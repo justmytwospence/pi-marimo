@@ -416,8 +416,8 @@ export default function piMarimo(pi: ExtensionAPI): void {
       return act({ url: f.attachment.url, sessionId });
     }
   };
-  // Acquire a known writable consumer before sending anything. Never change the followed
-  // attachment: inline drafts are keyed by its original notebook/session identity.
+  // Inline mutations use the followed session directly, without opening a competing editor.
+  // Drafts and services remain bound to that notebook/session identity.
   const editors = new InlineEditorManager();
   const editServices = new Map<NotebookState, { service: EditCellService; isCurrent: () => boolean; target: EditorSession }>();
   const packageClients = new Map<NotebookState, { client: PackageClient; target: EditorSession; isCurrent: () => boolean }>();
@@ -444,9 +444,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
     const notebook = f.notebook;
     const current = () => watcher?.followed().some(o => o.notebook === notebook && o.connection === "connected" && o.notebook.ready && o.attachment.url === url && o.attachment.path === path && o.attachment.sessionId === sessionId);
     if (!current()) throw new Error("Notebook session changed; your draft is kept");
-    const writableSessionId = await headless.attach(url, path, process.env.MARIMO_TOKEN);
-    if (!current()) throw new Error("Notebook session changed; your draft is kept");
-    return { url, sessionId: writableSessionId };
+    return { url, sessionId };
   };
   // runScratch refreshes authentication by reposting on 401/403. That is useful for
   // ordinary scratch work, but editor mutations must never be submitted twice.
@@ -468,7 +466,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
     const anchors = [...notebook.cells.values()];
     const owner = watcher;
     const target = await resolveEditorTarget(f);
-    const isCurrent = () => watcher === owner && headless.has(url, path) && (anchors.length === 0 || anchors.some(cell => notebook.cells.get(cell.id) === cell)) &&
+    const isCurrent = () => watcher === owner && (anchors.length === 0 || anchors.some(cell => notebook.cells.get(cell.id) === cell)) &&
       (watcher?.followed().some(o => o.notebook === notebook && o.connection === "connected" && notebook.ready && o.attachment.url === url && o.attachment.path === path && o.attachment.sessionId === sessionId) ?? false);
     if (!isCurrent()) throw new Error("Notebook session changed; your draft is kept");
     pruneEditServices();
@@ -497,7 +495,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
           const changes = ids.flatMap(cellId => typeof source[cellId] === "string"
             ? [{ type: "set-code", cellId, code: source[cellId] }]
             : source[cellId] === null ? [{ type: "delete-cell", cellId }] : []);
-          notebook.apply("notebook-document-transaction", { source: "kernel", changes });
+          notebook.apply("notebook-document-transaction", { transaction: { source: "kernel", changes } });
           schedule();
         } finally { reconciliations.delete(controller); }
       },
@@ -511,7 +509,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
     const anchors = [...notebook.cells.values()];
     const owner = watcher;
     const target = await resolveEditorTarget(f);
-    const isCurrent = () => watcher === owner && headless.has(url, path) && (anchors.length === 0 || anchors.some(cell => notebook.cells.get(cell.id) === cell)) &&
+    const isCurrent = () => watcher === owner && (anchors.length === 0 || anchors.some(cell => notebook.cells.get(cell.id) === cell)) &&
       (watcher?.followed().some(o => o.notebook === notebook && o.connection === "connected" && notebook.ready && o.attachment.url === url && o.attachment.path === path && o.attachment.sessionId === sessionId) ?? false);
     if (!isCurrent()) throw new Error("Notebook session changed; refresh packages");
     pruneEditServices();
@@ -682,12 +680,14 @@ export default function piMarimo(pi: ExtensionAPI): void {
   /** The followed notebooks this session uses, the current one first. */
   const mine = () => (watcher?.followed() ?? []).filter((f) => f.engaged);
 
-  /** Notebooks this process opened without a browser (core/headless.ts), so marimo-pair has a session to talk to. */
-  /** Opens a waiting notebook's session on its server, and waits for the watcher to follow it. */
+  /** Opens a waiting notebook's session without a browser and waits for that exact session to be followed. */
   const attachWaiting = async (w: Pick<Waiting, "url" | "path">): Promise<void> => {
-    await headless.attach(w.url, w.path, process.env.MARIMO_TOKEN);
-    watcher?.refresh();
-    await watcher?.settle(3000);
+    const owner = watcher;
+    if (!owner) throw new Error("Notebook watcher is unavailable");
+    const sessionId = await headless.attach(w.url, w.path, process.env.MARIMO_TOKEN);
+    if (watcher !== owner || !await owner.waitForReady({ url: w.url, path: w.path, sessionId }, 3000) || watcher !== owner) {
+      throw new Error(`Could not follow the ready notebook at ${w.url} (${w.path}, session ${sessionId}); no action was sent`);
+    }
   };
   /**
    * `/marimo edit` and `/marimo new`: follow the file wherever it is, and open it in the view. A
@@ -1000,7 +1000,11 @@ export default function piMarimo(pi: ExtensionAPI): void {
     if (!targets.length || !watcher) return undefined;
     // A marimo-pair call at a server whose notebook is open in no browser: open it here first (no browser needed).
     const unopened = waitingFor(targets);
-    if (unopened.length) await Promise.allSettled(unopened.map((w) => attachWaiting(w)));
+    if (unopened.length) {
+      const results = await Promise.allSettled(unopened.map((w) => attachWaiting(w)));
+      const failure = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+      if (failure) return { block: true, reason: `marimo: ${failure.reason instanceof Error ? failure.reason.message : String(failure.reason)}` };
+    }
     if (!watcher) return undefined;
     const before = watcher.engaged().length;
     watcher.touch(targets);

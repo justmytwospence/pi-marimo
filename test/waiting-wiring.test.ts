@@ -1,10 +1,11 @@
 // index.ts with servers waiting for their notebook to be opened: the footer lines (an open
 // notebook's line unchanged, waiting ones `not open` and linked), and /marimo open.
+import { readFileSync } from "node:fs";
 import { afterEach, expect, test, vi } from "vitest";
 import { setCapabilityOverrides } from "@earendil-works/pi-tui";
 import type { Cancellable, Io, StreamEnd } from "../src/core/io.js";
 
-const host = vi.hoisted(() => ({ sessions: {} as Record<string, Record<string, { path: string }>>, spawned: [] as Array<[string, string[]]> }));
+const host = vi.hoisted(() => ({ sessions: {} as Record<string, Record<string, { path: string }>>, spawned: [] as Array<[string, string[]]>, feeds: [] as Array<(text: string) => void> }));
 
 vi.mock("node:child_process", () => ({
   spawn: (cmd: string, args: string[]) => {
@@ -20,7 +21,7 @@ vi.mock("../src/core/node-io.js", () => ({
       const port = new URL(url).port;
       return { files: [{ path: port === "2718" ? "/w/0_first.py" : "/w/1_second.py", isDirectory: false, isMarimoFile: true }] };
     },
-    stream: (): Cancellable<StreamEnd> => ({ done: new Promise(() => undefined), cancel: () => undefined }),
+    stream: (_url, _headers, feed): Cancellable<StreamEnd> => { host.feeds.push(feed); return { done: new Promise(() => undefined), cancel: () => undefined }; },
     realpath: async (p: string) => p,
     sleep(ms: number): Cancellable<void> {
       let t: ReturnType<typeof setTimeout> | undefined;
@@ -68,7 +69,7 @@ function setup(select?: (title: string, options: string[]) => string | undefined
   };
   const ctx = { cwd: "/w", mode, isIdle: () => true, ui, sessionManager: { getSessionId: () => "waiting-session", getBranch: () => entries, getLeafId: () => entries.at(-1)?.id ?? null } };
   piMarimo(pi as never);
-  const fire = async (name: string, event: unknown = {}) => { for (const h of handlers.get(name) ?? []) await h(event, ctx); };
+  const fire = async (name: string, event: unknown = {}) => { let result: unknown; for (const h of handlers.get(name) ?? []) result = await h(event, ctx); return result; };
   const live = () => [...statuses].filter(([k, v]) => v !== undefined && k.startsWith("marimo") && k !== "marimo-lens").sort(([a], [b]) => a.localeCompare(b)).map(([, v]) => v);
   return { fire, statuses, live, notes, section: () => offered, run: (args: string) => command!.handler(args, ctx) };
 }
@@ -76,6 +77,7 @@ function setup(select?: (title: string, options: string[]) => string | undefined
 afterEach(() => {
   host.sessions = {};
   host.spawned.length = 0;
+  host.feeds.length = 0;
   setCapabilityOverrides({});
   vi.unstubAllGlobals();
 });
@@ -178,7 +180,7 @@ test("a marimo-pair call at a server whose notebook is open nowhere opens it fir
       sockets.push(this);
       // The server starts the kernel and lists the session.
       queueMicrotask(() => {
-        host.sessions[new URL(url).port] = { s_new: { path: new URL(url).port === "2718" ? "/w/0_first.py" : "/w/1_second.py" } };
+        host.sessions[new URL(url).port] = { [new URL(url).searchParams.get("session_id")!]: { path: new URL(url).port === "2718" ? "/w/0_first.py" : "/w/1_second.py" } };
         this.onmessage?.({ data: '{"op": "kernel-ready", "data": {}}' });
       });
     }
@@ -189,7 +191,13 @@ test("a marimo-pair call at a server whose notebook is open nowhere opens it fir
   await x.fire("session_start");
   await until(() => (x.section()?.pill(Date.now())?.rows?.length ?? 0) === 2);
   const pair = "bash /s/marimo-pair/scripts/execute-code.sh --url http://127.0.0.1:2719 --file /w/1_second.py -c 'print(1)'";
-  await x.fire("tool_call", { toolCallId: "t1", input: { command: pair } });
+  let completed = false;
+  const first = x.fire("tool_call", { toolCallId: "t1", toolName: "bg_run", input: { command: pair } }).then(() => { completed = true; });
+  await until(() => host.feeds.length > 0);
+  expect(completed).toBe(false);
+  host.feeds.at(-1)!(readFileSync(new URL("./fixtures/kiosk-run.sse", import.meta.url), "utf8"));
+  await first;
+  expect(completed).toBe(true);
   // Only the server the call names was opened, through the page's own WebSocket address.
   expect(sockets).toHaveLength(1);
   const url = new URL(sockets[0]!.url);
@@ -205,6 +213,22 @@ test("a marimo-pair call at a server whose notebook is open nowhere opens it fir
   expect(host.spawned).toEqual([]);
   await x.fire("session_shutdown");
   vi.unstubAllGlobals();
+});
+
+test("a failed or timed-out first attachment blocks the action instead of dispatching it", async () => {
+  const { HeadlessSessions } = await import("../src/core/headless.js");
+  const { MarimoWatcher } = await import("../src/core/watcher.js");
+  const attach = vi.spyOn(HeadlessSessions.prototype, "attach").mockRejectedValueOnce(new Error("socket failed")).mockResolvedValue("s_exact");
+  const ready = vi.spyOn(MarimoWatcher.prototype, "waitForReady").mockResolvedValue(false);
+  const x = setup();
+  try {
+    await x.fire("session_start");
+    await until(() => x.live().length === 2);
+    const event = { toolName: "bash", input: { command: "bash /s/marimo-pair/scripts/execute-code.sh --url http://127.0.0.1:2719 --file /w/1_second.py -c 'print(1)'" } };
+    expect(await x.fire("tool_call", event)).toMatchObject({ block: true, reason: expect.stringContaining("socket failed") });
+    expect(await x.fire("tool_call", event)).toMatchObject({ block: true, reason: expect.stringContaining("no action was sent") });
+    expect(ready).toHaveBeenCalledExactlyOnceWith({ url: "http://127.0.0.1:2719", path: "/w/1_second.py", sessionId: "s_exact" }, 3000);
+  } finally { await x.fire("session_shutdown"); attach.mockRestore(); ready.mockRestore(); }
 });
 
 test("Enter on a `not open` row opens the notebook here and shows its view; if it cannot, the browser opens instead", async () => {

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Pi targets the followed marimo kernel for notebook edits and runs, whether a browser is attached or not. An initial browser-free action waits for that kernel to be ready. Source updates do not implicitly rerun unrelated cells.
+
 ## 0.9.1
 
 - The notebook rows under the prompt no longer walk the whole session and copy every run's output on each screen redraw, which kept long idle sessions busy.

@@ -1,9 +1,9 @@
 // Opt-in against a real marimo: PI_MARIMO_LIVE_TEST=1 and `marimo` on PATH. What the view does to a
 // notebook, end to end: Pi starts the server, opens the notebook without a browser, runs its cells,
 // sets a widget, runs Python in the scratchpad, and marks a cell with marimo-lens 0.2.3.
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, onTestFinished, test } from "vitest";
+import { expect, onTestFinished, test, vi } from "vitest";
 import { EditCellService } from "../src/core/edit-cell.js";
 import { ExecutionWaveObserver } from "../src/core/execution-observer.js";
 import { PackageClient } from "../src/core/packages.js";
@@ -396,4 +396,97 @@ async with cm.get_context() as ctx:
   } finally {
     editor?.dispose();
   }
+}, 120_000);
+
+// Disposable lazy notebook. Leave durable evidence if the unrelated cell ever starts.
+const browserSaveNotebook = (sentinel: string) => `import marimo
+
+app = marimo.App()
+
+
+@app.cell
+def _():
+    shared_state = []
+    len(shared_state)
+    return (shared_state,)
+
+
+@app.cell
+def _():
+    view_probe = -1
+    view_probe
+    return (view_probe,)
+
+
+@app.cell
+def _():
+    from pathlib import Path as _Path
+
+    _Path(${JSON.stringify(sentinel)}).touch()
+    raise RuntimeError("unrelated expensive cell must not run")
+    return
+
+
+if __name__ == "__main__":
+    app.run()
+`;
+
+test.skipIf(!live)("Pi saves and explicitly runs in the browser-owned lazy kernel without reconnecting the browser", async () => {
+  const fixture = liveMarimoFixture();
+  const file = join(fixture.dir, "browser-save.py");
+  const sentinel = join(fixture.dir, "expensive-ran");
+  writeFileSync(file, browserSaveNotebook(sentinel));
+  writeFileSync(join(fixture.dir, "pyproject.toml"), '[tool.marimo.runtime]\nauto_instantiate = false\non_cell_change = "lazy"\n');
+  const url = await fixture.start(file);
+  const sessionId = "browser-owner";
+  const browser = await fixture.openBrowser(file, sessionId);
+  const sessions = await fixture.sessions();
+  expect(sessions).toEqual([expect.objectContaining({ sessionId, path: file, pairSessionId: expect.any(String) })]);
+  expect(browser.messages.find(({ op }) => op === "kernel-ready")?.data).toMatchObject({
+    kiosk: false, consumer_capabilities: { edit: true }, stable_session_id: sessions[0]!.pairSessionId,
+  });
+
+  // Pi follows the existing consumer instead of opening a competing editor socket.
+  const watcher = fixture.watch();
+  const { attachment: target, notebook } = await fixture.follow(file, sessionId);
+  const [seed, view, expensive] = notebook.ordered();
+  const browserTarget = { url, sessionId };
+  await runCells(browserTarget, [{ id: seed!.id, code: seed!.code }]);
+  await until(() => scalarResult(seed!.output) === "0" && seed!.status === "idle");
+  // This value exists only in the browser's running kernel, not in the notebook source.
+  expect(await runScratch(browserTarget, "shared_state.append(41)", undefined, () => {},
+    AbortSignal.any([fixture.signal, AbortSignal.timeout(10_000)]))).toMatchObject({ success: true });
+
+  const code = "view_probe = shared_state.pop() + 1\nview_probe";
+  const editor = new EditCellService({
+    target, notebook, timeoutMs: 30_000,
+    isCurrent: () => watcher.followed().some((f) => f.notebook === notebook && f.attachment.path === file && f.attachment.sessionId === sessionId && f.connection === "connected"),
+    // A receipt may race the watcher. Only accept the actual stream event, never patch the local cell.
+    reconcile: () => vi.waitFor(() => expect(view!.code).toBe(code), { timeout: 5000 }),
+  });
+  onTestFinished(() => editor.dispose());
+  const sinceSave = browser.messages.length;
+  const receipt = await editor.saveCell(view!.id, code, view!.code);
+  expect(receipt.canonicalCode).toBe(code);
+  await vi.waitFor(() => expect(browser.messages.slice(sinceSave)).toContainEqual(expect.objectContaining({
+    op: "notebook-document-transaction",
+    data: expect.objectContaining({ transaction: expect.objectContaining({
+      source: "code-mode", changes: expect.arrayContaining([{ type: "set-code", cellId: view!.id, code }]),
+    }) }),
+  })), { timeout: 10_000 });
+  expect(view!.output).toBeUndefined();
+  expect(view!.lastRunMs).toBeUndefined();
+
+  const sinceRun = browser.messages.length;
+  await editor.runSavedCell(view!.id, receipt.canonicalCode);
+  await vi.waitFor(() => expect(browser.messages.slice(sinceRun)).toContainEqual(expect.objectContaining({
+    op: "cell-op",
+    data: expect.objectContaining({ cell_id: view!.id, output: expect.objectContaining({ channel: "output", data: expect.stringContaining(">42</pre>") }) }),
+  })), { timeout: 10_000 });
+  await until(() => scalarResult(view!.output) === "42" && view!.status === "idle");
+  expect(expensive!.lastRunMs).toBeUndefined();
+  expect(existsSync(sentinel)).toBe(false);
+  expect(browser.connected).toBe(true);
+  expect(browser.messages.filter(({ op }) => op === "kernel-ready" || op === "reconnected").map(({ op }) => op)).toEqual(["kernel-ready"]);
+  expect(await fixture.sessions()).toEqual(sessions);
 }, 120_000);

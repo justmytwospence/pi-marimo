@@ -137,6 +137,7 @@ class Follower {
         file: target.path,
         token: this.options.token,
         onMessage: (op, data) => {
+          if (this.stopped || target !== this.target) return;
           const changed = this.notebook.apply(op, data);
           if (op === "kernel-ready") this.set("connected");
           if (changed) this.changed();
@@ -159,6 +160,7 @@ export class MarimoWatcher {
   private followers = new Map<string, Follower>();
   private stopped = true;
   private scanned = false;
+  private refreshGeneration = 0;
   private wake?: () => void;
   private loop?: Promise<void>;
   private realCwd?: string;
@@ -339,8 +341,23 @@ export class MarimoWatcher {
     }
   }
 
-  /** Rescan now instead of at the next poll. */
+  /** Wait for this exact session, not merely a completed scan or another notebook. */
+  async waitForReady(target: { url: string; path: string; sessionId: string }, ms: number): Promise<boolean> {
+    const real = await this.real(target.path);
+    this.refresh();
+    const end = Date.now() + ms;
+    while (!this.stopped) {
+      if (this.followed().some(f => sameServer(f.attachment.url, target.url) && f.canonicalPath === real && f.attachment.sessionId === target.sessionId && f.connection === "connected" && f.notebook.ready)) return true;
+      const remaining = end - Date.now();
+      if (remaining <= 0) break;
+      await this.options.io.sleep(Math.min(50, remaining)).done;
+    }
+    return false;
+  }
+
+  /** Rescan now instead of at the next poll, including when a scan is already in flight. */
   refresh(): void {
+    this.refreshGeneration++;
     this.wake?.();
   }
 
@@ -472,6 +489,7 @@ export class MarimoWatcher {
   private async run(): Promise<void> {
     const pollMs = this.options.pollMs ?? 5000;
     while (!this.stopped) {
+      const generation = this.refreshGeneration;
       const scan = await this.targets().catch(() => undefined);
       if (this.stopped) break;
       if (scan) {
@@ -483,9 +501,11 @@ export class MarimoWatcher {
         }
       }
       if (!this.scanned) { this.scanned = true; this.options.onChange(); }
+      if (generation !== this.refreshGeneration) continue;
       const sleep = this.options.io.sleep(this.mode.kind === "off" ? 60_000 : pollMs);
       this.wake = sleep.cancel;
       await sleep.done;
+      this.wake = undefined;
     }
   }
 }

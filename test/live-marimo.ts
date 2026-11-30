@@ -73,7 +73,7 @@ class LiveMarimo {
   readonly io: ReturnType<typeof nodeIo>;
   private readonly children = new Set<ReturnType<typeof launch>>();
   private readonly headless = new HeadlessSessions();
-  private readonly streams: Array<ReturnType<LiveMarimo["io"]["stream"]>> = [];
+  private readonly closeBrowsers: Array<() => Promise<void>> = [];
   private watcher?: MarimoWatcher;
   private server?: ReturnType<typeof launch>;
   private disposePromise?: Promise<void>;
@@ -145,9 +145,13 @@ class LiveMarimo {
     } finally { waiting.abort(); }
   }
 
+  sessions() {
+    return listSessions(this.io, this.url);
+  }
+
   private async registered(file: string, sessionId: string, requireNotebookId = false): Promise<void> {
     await this.ready(`file/session registration (${file}, ${sessionId}${requireNotebookId ? ", host notebook id" : ""})`, async () => {
-      const sessions = await listSessions(this.io, this.url);
+      const sessions = await this.sessions();
       const session = sessions.find((entry) => entry.sessionId === sessionId);
       return session !== undefined && (!requireNotebookId || !!session.notebookId) &&
         await this.io.realpath(resolve(this.dir, session.path)) === file;
@@ -162,9 +166,50 @@ class LiveMarimo {
     return id;
   }
 
-  async openBrowser(file: string, sessionId: string): Promise<void> {
+  async openBrowser(file: string, sessionId: string, ownerSessionId = sessionId) {
     this.signal.throwIfAborted();
-    // Stand in for the browser: the main consumer creates and holds the session, not a kiosk.
+    // The default browser transport is a normal /ws connection, not a kiosk request. Using
+    // a distinct id when joining a live editor avoids a same-id reconnect/takeover.
+    const address = new URL("/ws", this.url);
+    address.protocol = "ws:";
+    address.search = new URLSearchParams({ session_id: sessionId, file }).toString();
+    const socket = new WebSocket(address);
+    const messages: Array<{ op: string; data: unknown }> = [];
+    let problem: string | undefined;
+    const closed = new Promise<CloseEvent>((resolve) => socket.addEventListener("close", resolve, { once: true }));
+    const close = async () => {
+      socket.close();
+      await bounded(closed, STOP_MS, () => new Error(`fixture browser WebSocket ${sessionId} did not close`));
+    };
+    this.closeBrowsers.push(close);
+    void closed.then(({ code, reason }) => { problem ??= `closed (${code}: ${reason})`; });
+    socket.addEventListener("error", () => { problem ??= "connection error"; });
+    socket.addEventListener("message", ({ data }) => {
+      try {
+        const frame: unknown = typeof data === "string" ? JSON.parse(data) : undefined;
+        if (!frame || typeof frame !== "object" || !("op" in frame) || typeof frame.op !== "string" || !("data" in frame)) {
+          throw new Error("expected a JSON {op, data} text frame");
+        }
+        messages.push({ op: frame.op, data: frame.data });
+      } catch (error) {
+        problem ??= `invalid browser frame: ${String(error)}`;
+      }
+    });
+    await this.ready(`browser kernel (${file}, ${sessionId})`, () => {
+      if (problem) throw this.server!.diagnostic(`live marimo browser WebSocket for ${file}: ${problem}`);
+      return messages.some(({ op }) => op === "kernel-ready");
+    });
+    await this.registered(file, ownerSessionId);
+    return {
+      messages,
+      get connected() { return socket.readyState === WebSocket.OPEN && !problem; },
+      close,
+    };
+  }
+
+  /** HTTP-only transport for tests of the fixture against the fake server. */
+  async openBrowserSse(file: string, sessionId: string): Promise<void> {
+    this.signal.throwIfAborted();
     const query = new URLSearchParams({ session_id: sessionId, file });
     const parser = new SseParser();
     const decoder = new SessionDecoder();
@@ -174,7 +219,10 @@ class LiveMarimo {
         if (message.op === "kernel-ready") kernelReady = true;
       }
     });
-    this.streams.push(stream);
+    this.closeBrowsers.push(async () => {
+      stream.cancel();
+      await bounded(stream.done, STOP_MS, () => new Error(`fixture browser SSE ${sessionId} did not close`));
+    });
     let ended = false;
     void stream.done.then(() => { ended = true; });
     await this.ready(`browser kernel (${file}, ${sessionId})`, () => {
@@ -204,8 +252,7 @@ class LiveMarimo {
 
   async runPair(sessionId: string, code: string): Promise<void> {
     // The browser consumer id keys /api/sessions, but the CLI takes the stable id in its value.
-    const sessions = await listSessions(this.io, this.url);
-    const stableId = sessions.find((session) => session.sessionId === sessionId)?.pairSessionId;
+    const stableId = (await this.sessions()).find((session) => session.sessionId === sessionId)?.pairSessionId;
     if (!stableId) throw this.server!.diagnostic(`live marimo pair execute: no stable session id for ${sessionId}`);
     // In default JSON mode the CLI puts failure details on stdout, which the fixture discards.
     const run = this.launch(["pair", "execute", "--url", this.url, "--session", stableId, "--code-file", "-", "--stream"], code);
@@ -220,11 +267,10 @@ class LiveMarimo {
 
   private async cleanup(): Promise<void> {
     this.abort.abort(new Error("live marimo fixture disposed"));
-    for (const stream of this.streams) stream.cancel();
     this.headless.closeAll();
     const stopped = await Promise.allSettled([
       this.watcher?.stop(),
-      ...this.streams.map((stream) => bounded(stream.done, STOP_MS, () => new Error("fixture browser stream did not close"))),
+      ...this.closeBrowsers.map((close) => close()),
       ...[...this.children].map((child) => child.stop()),
     ]);
     const problems = stopped.flatMap((result) => result.status === "rejected" ? [result.reason] : []);

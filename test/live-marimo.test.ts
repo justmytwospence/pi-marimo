@@ -38,7 +38,7 @@ posixTest("HTTP, a registered session, and kernel readiness are distinct phases"
   await start;
 
   let opened = false;
-  const session = fixture.openBrowser(file, "browser").then(() => { opened = true; });
+  const session = fixture.openBrowserSse(file, "browser").then(() => { opened = true; });
   await expect.poll(() => existsSync(marker("stream-open"))).toBe(true);
   writeFileSync(marker("register-session"), "");
   await expect.poll(async () => Object.keys(await (await fetch(`${fixture.url}/api/sessions`)).json())).toEqual(["browser"]);
@@ -72,7 +72,7 @@ posixTest("a ready kernel without the exact session registration times out", asy
   writeFileSync(join(fixture.dir, "register-server"), "");
   writeFileSync(join(fixture.dir, "kernel-ready"), "");
   await fixture.start(file, 1500);
-  await expect(fixture.openBrowser(file, "unregistered")).rejects.toThrow(/file\/session registration.*readiness timed out/);
+  await expect(fixture.openBrowserSse(file, "unregistered")).rejects.toThrow(/file\/session registration.*readiness timed out/);
   expect(existsSync(join(fixture.dir, "kernel-sent"))).toBe(true);
 });
 
@@ -82,7 +82,7 @@ posixTest("disposal closes streams and owned server and pair children, leaving a
   const file = join(fixture.dir, "fixture.py");
   const [url, otherUrl] = await Promise.all([fixture.start(file), other.start(other.dir)]);
   const { pid } = JSON.parse(readFileSync(join(fixture.dir, "server"), "utf8")) as { pid: number };
-  await fixture.openBrowser(file, "browser");
+  await fixture.openBrowserSse(file, "browser");
   const watcher = fixture.watch();
   await fixture.follow(file, "browser");
   await expect(fixture.runPair("not-registered", "pass")).rejects.toThrow(/no stable session id for not-registered/);

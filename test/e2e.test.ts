@@ -1,7 +1,8 @@
 // Opt-in against a real marimo server: PI_MARIMO_LIVE_TEST=1 and `marimo` on PATH.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
+import { kernelHeaders, runScratch, type ScratchEvent } from "../src/core/kernel.js";
 import { liveMarimoFixture, marimoEnabled } from "./live-marimo.js";
 
 const NOTEBOOK = `import marimo
@@ -131,4 +132,68 @@ test.skipIf(!marimoEnabled())("follows the notebooks open under the cwd, the mos
   watcher.setMode({ kind: "pinned", paths: [other, hidden] });
   const paths = () => watcher.followed().map((f) => f.attachment.path).sort().join();
   await until(() => paths() === [hidden, other].sort().join() && watcher.followed().every((f) => f.connection === "connected"));
+}, 120_000);
+
+test.skipIf(!marimoEnabled())("a browser joins and leaves an already running Pi headless kernel", async () => {
+  const fixture = liveMarimoFixture();
+  const file = join(fixture.dir, "nb.py");
+  writeFileSync(file, NOTEBOOK);
+  const url = await fixture.start(file);
+  const watcher = fixture.watch();
+  await fixture.ready("waiting notebook", () => watcher.waiting().some((entry) => entry.canonicalPath === file));
+  expect(await fixture.sessions()).toEqual([]);
+
+  const sessionId = await fixture.attach(file);
+  const { notebook } = await fixture.follow(file, sessionId);
+  const [imports, title, section, slow] = notebook.ordered();
+  const sessions = await fixture.sessions();
+  expect(sessions).toEqual([expect.objectContaining({ sessionId, path: file, pairSessionId: expect.any(String) })]);
+  // Run only the cells we need, by the stable pair id, before opening any browser consumer.
+  await fixture.runPair(sessionId, `import marimo._code_mode as cm
+async with cm.get_context() as ctx:
+    ctx.run_cell(${JSON.stringify(imports!.id)})
+    ctx.run_cell(${JSON.stringify(title!.id)})
+ctx.globals["time"]._pi_marimo_probe = ["pi"]
+`);
+  await until(() => title!.output?.text?.includes("Loading"));
+
+  const browserId = "browser-joins-pi";
+  const browser = await fixture.openBrowser(file, browserId, sessionId);
+  expect(browser.messages.find(({ op }) => op === "kernel-ready")?.data).toMatchObject({
+    kiosk: true, consumer_capabilities: { edit: false }, stable_session_id: sessions[0]!.pairSessionId,
+    cell_ids: notebook.order,
+  });
+  // A distinct consumer sees replayed output and the Python state that only Pi had set.
+  await vi.waitFor(() => expect(browser.messages).toContainEqual(expect.objectContaining({
+    op: "cell-op",
+    data: expect.objectContaining({ cell_id: title!.id, output: expect.objectContaining({ channel: "output", data: expect.stringContaining("Loading") }) }),
+  })), { timeout: 10_000 });
+  const browserTarget = { url, sessionId: browserId };
+  const events: ScratchEvent[] = [];
+  const shared = await runScratch(browserTarget, 'assert time._pi_marimo_probe == ["pi"]\ntime._pi_marimo_probe.append("browser")', undefined,
+    (event) => events.push(event), AbortSignal.any([fixture.signal, AbortSignal.timeout(10_000)]));
+  expect(shared.success, JSON.stringify(events)).toBe(true);
+  expect(await fixture.sessions()).toEqual(sessions);
+
+  const headers = await kernelHeaders(browserTarget);
+  const browserStatus = () => fixture.io.getJson(`${url}/api/kernel/status`, headers, 2000);
+  expect(await browserStatus()).toEqual({ state: "idle" });
+  expect(browser.connected).toBe(true);
+  await browser.close();
+  // Wait until marimo has detached the consumer, not just until the local fetch was aborted.
+  await vi.waitFor(async () => expect(await browserStatus()).toBeUndefined(), { timeout: 10_000 });
+  await fixture.runPair(sessionId, `import marimo._code_mode as cm
+assert time._pi_marimo_probe == ["pi", "browser"]
+assert "y" not in globals()
+async with cm.get_context() as ctx:
+    ctx.run_cell(${JSON.stringify(section!.id)})
+`);
+  await until(() => section!.output?.text?.includes("Slow step"));
+  expect(slow!.output).toBeUndefined();
+  expect(slow!.lastRunMs).toBeUndefined();
+  expect(await fixture.sessions()).toEqual(sessions);
+  expect(watcher.followed()).toEqual([expect.objectContaining({ connection: "connected", notebook,
+    attachment: expect.objectContaining({ sessionId, path: file, url }),
+  })]);
+  expect(notebook.cells.get(title!.id)).toBe(title); // No watcher reset or kernel replay on browser close.
 }, 120_000);

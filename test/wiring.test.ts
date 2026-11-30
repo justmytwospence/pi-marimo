@@ -49,7 +49,7 @@ const { ExecutionHost } = await import("../src/core/execution.js");
 const { ExecutionSession } = await import("../src/executions.js");
 const { EditCellService } = await import("../src/core/edit-cell.js");
 
-test("inline services acquire a writable target first, never replay a failed mutation, and dispose", async () => {
+test("inline services use the followed session, never replay a failed mutation, and dispose", async () => {
   const x = setup();
   const order: string[] = [];
   const attach = vi.spyOn(HeadlessSessions.prototype, "attach").mockImplementation(async () => { order.push("acquire"); return "write-session"; });
@@ -70,11 +70,13 @@ test("inline services acquire a writable target first, never replay a failed mut
     expect(actions.editors).toBeDefined();
     const editorDispose = vi.spyOn(actions.editors, "dispose");
     await expect(actions.saveCell(f, "PKri", "draft", "base")).rejects.toThrow("HTTP 500");
-    expect(order).toEqual(["acquire", "save"]);
+    expect(order).toEqual(["save"]);
+    expect(attach).not.toHaveBeenCalled();
     expect(save).toHaveBeenCalledOnce();
+    expect((save.mock.instances[0] as any).options.target).toEqual({ url: SERVER, sessionId: "s1" });
     expect(run).not.toHaveBeenCalled();
     await actions.runSavedCell(f, "PKri", "canonical");
-    expect(order).toEqual(["acquire", "save", "acquire", "run"]);
+    expect(order).toEqual(["save", "run"]);
     expect(run).toHaveBeenCalledExactlyOnceWith("PKri", "canonical");
     f.connection = "disconnected";
     await expect(actions.saveCell(f, "PKri", "draft", "base")).rejects.toThrow("session changed");
@@ -89,7 +91,7 @@ test("inline services acquire a writable target first, never replay a failed mut
   }
 });
 
-test("package clients are lazy, writable-session-bound, reused and disposed", async () => {
+test("package clients are lazy, followed-session-bound, reused and disposed", async () => {
   const { PackageClient } = await import("../src/core/packages.js");
   const x = setup();
   const attach = vi.spyOn(HeadlessSessions.prototype, "attach").mockResolvedValue("package-write-session");
@@ -106,7 +108,8 @@ test("package clients are lazy, writable-session-bound, reused and disposed", as
     const f = view.actions.followed()[0];
     const client = await view.actions.packages(f);
     expect(client).toBeInstanceOf(PackageClient);
-    expect(client.options.target.sessionId).toBe("package-write-session");
+    expect(client.options.target.sessionId).toBe("s1");
+    expect(attach).not.toHaveBeenCalled();
     expect(client.options.filename).toBe("/w/nb.py");
     expect(client.options.executeOnce).toBeTypeOf("function");
     expect(await view.actions.packages(f)).toBe(client);
@@ -114,6 +117,38 @@ test("package clients are lazy, writable-session-bound, reused and disposed", as
     await expect(view.actions.packages(f)).rejects.toThrow("session changed");
     await x.fire("session_shutdown"); expect(dispose).toHaveBeenCalled();
   } finally { view?.dispose(); await x.fire("session_shutdown"); attach.mockRestore(); has.mockRestore(); dispose.mockRestore(); }
+});
+
+test("reconciliation applies the read snapshot but never overwrites a later transaction", async () => {
+  const x = setup();
+  const save = vi.spyOn(EditCellService.prototype, "saveCell").mockResolvedValue({ canonicalCode: "", requestId: "test" });
+  let release: (() => void) | undefined;
+  let delayed = false;
+  const posts: string[] = [];
+  vi.stubGlobal("fetch", async (_url: string, init: any) => {
+    if (init?.method !== "POST") return { ok: true, status: 200, text: async () => '<html data-token="tok123">' };
+    posts.push(init.headers["Marimo-Session-Id"]);
+    const marker = /pi-marimo-reconcile-[\w-]+:/u.exec(JSON.parse(init.body).code)![0];
+    return { ok: true, status: 200, body: (async function* () {
+      if (delayed) await new Promise<void>(r => { release = r; });
+      yield new TextEncoder().encode(`event: stdout\ndata: ${JSON.stringify({ data: marker + JSON.stringify({ PKri: "reconciled" }) })}\n\nevent: done\ndata: {"success":true}\n\n`);
+    })() };
+  });
+  let view: any;
+  try {
+    const nb = await followedNotebook(x); view = nb.view;
+    await view.actions.saveCell(nb.f, "PKri", "draft", "base");
+    const options = (save.mock.instances[0] as any).options;
+    await options.reconcile();
+    expect(nb.f.notebook.cells.get("PKri").code).toBe("reconciled");
+    delayed = true;
+    const pending = options.reconcile();
+    await until(() => !!release);
+    nb.f.notebook.apply("notebook-document-transaction", { transaction: { source: "code-mode", changes: [{ type: "set-code", cellId: "PKri", code: "newer" }] } });
+    release!(); await pending;
+    expect(nb.f.notebook.cells.get("PKri").code).toBe("newer");
+    expect(posts).toEqual(["s1", "s1"]);
+  } finally { view?.dispose(); await x.fire("session_shutdown"); save.mockRestore(); vi.unstubAllGlobals(); }
 });
 
 test("native inline confirmations default to cancel, fit phone labels, and copy via OSC52", async () => {
