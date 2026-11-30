@@ -115,8 +115,8 @@ export function stripScratchLens(text: string): string {
 export const PROBE_TIMEOUT_MS = 30_000;
 /** The probe did not answer in time: transient, nothing was submitted, and a retry is safe. */
 class ProbeTimeout extends Error {}
-const MAX_BYTES = 16 * 1024;
-const MAX_LINES = 200;
+export const MAX_RETAINED_BYTES = 16 * 1024;
+export const MAX_RETAINED_LINES = 200;
 /** A draining streaming decoder: neither split UTF-8 nor arbitrarily large output grows memory. */
 class Tail {
   private readonly decoder = new StringDecoder("utf8");
@@ -132,10 +132,10 @@ class Tail {
     const lines = this.text.split("\n");
     // A final newline terminates the last line; it is not an additional empty line.
     const count = lines.length - (this.text.endsWith("\n") ? 1 : 0);
-    if (count > MAX_LINES) this.text = lines.slice(count - MAX_LINES).join("\n");
-    if (Buffer.byteLength(this.text) > MAX_BYTES) {
+    if (count > MAX_RETAINED_LINES) this.text = lines.slice(count - MAX_RETAINED_LINES).join("\n");
+    if (Buffer.byteLength(this.text) > MAX_RETAINED_BYTES) {
       const bytes = Buffer.from(this.text);
-      let offset = bytes.length - MAX_BYTES;
+      let offset = bytes.length - MAX_RETAINED_BYTES;
       while (offset < bytes.length && (bytes[offset]! & 0xc0) === 0x80) offset++;
       this.text = bytes.subarray(offset).toString("utf8");
     }
@@ -587,13 +587,12 @@ export class ExecutionHost {
         this.children.delete(child);
         entry.record.exitCode = code; entry.record.signal = signal;
         const state = !signal && code === 0 ? "succeeded" : !signal && code === 1 ? (entry.interrupted ? "interrupted" : "failed") : "unknown";
-        const guidance = entry.record.stderr.trim();
         const summary = state === "succeeded" ? "Python request succeeded; notebook descendants may still be running or have errors."
           : state === "interrupted" ? "Python execution was interrupted."
             : state === "failed" ? "Python execution failed."
               : "Execution outcome unknown. Inspect the notebook; do not retry automatically.";
         const alreadyTerminal = isExecutionTerminal(entry.record.state);
-        this.finish(entry, state, `${summary}${guidance ? `\n${guidance}` : ""}`);
+        this.finish(entry, state, summary);
         if (alreadyTerminal) this.changed(entry.record);
         this.prune(entry.record.owner.sessionId, entry.record.id);
       });

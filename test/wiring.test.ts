@@ -6,11 +6,15 @@ import { readFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
+import { runToolCall, type ToolCallHooks } from "@earendil-works/pi-agent-core";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { CODE_MODE_HELP } from "../src/cells.js";
+import { sourceHash } from "../src/core/cell-operation.js";
 import type { Cancellable, Io, StreamEnd } from "../src/core/io.js";
 import { NotebookState } from "../src/core/notebook.js";
 import { MarimoWatcher, type Followed } from "../src/core/watcher.js";
+import type { ExecuteParams } from "../src/executions.js";
 import { statusIcon } from "../src/ui/status.js";
 
 const CWD = "/w";
@@ -262,7 +266,7 @@ function setup(branch: unknown[] = [], mode = "tui", fullscreen = false) {
       return Promise.resolve();
     },
   };
-  const ctx = { cwd: CWD, mode, hasUI: fullscreen, isIdle: () => true, ui, sessionManager: { getSessionId: () => "wiring-session", getBranch, getLeafId: () => getBranch().at(-1)?.id ?? null } };
+  const ctx = { cwd: CWD, mode, hasUI: fullscreen, isIdle: () => true, ui, sessionManager: { getSessionId: () => "wiring-session", getBranch, buildContextEntries: getBranch, getLeafId: () => getBranch().at(-1)?.id ?? null } };
   piMarimo(pi as never);
   const fire = async (name: string, event: unknown = {}) => {
     for (const h of handlers.get(name) ?? []) await h(event, ctx);
@@ -277,7 +281,7 @@ function setup(branch: unknown[] = [], mode = "tui", fullscreen = false) {
   const prompt = async (event: unknown = {}) => {
     let message: any;
     for (const h of handlers.get("before_agent_start") ?? []) message = ((await h(event, ctx)) as any)?.message ?? message;
-    if (message) branch.push({ type: "custom_message", customType: message.customType, content: message.content, display: message.display });
+    if (message) branch.push({ type: "custom_message", customType: message.customType, content: message.content, display: message.display, details: message.details });
     return message as { customType: string; content: string; display: boolean } | undefined;
   };
   /** Runs `/name args` as pi would. */
@@ -611,7 +615,7 @@ test("session scope: a notebook open under the cwd gets no footer until this ses
   const msg = await x.prompt();
   expect(msg?.display).toBe(false);
   expect(x.handlers.get("context")).toBeUndefined();
-  expect(msg?.content).toMatch(/^Other marimo notebooks open under this directory, not used in this session.*\/w\/nb\.py$/u);
+  expect(msg?.content).toMatch(/Other marimo notebooks open under this directory, not used in this session.*\/w\/nb\.py/u);
 
   // The agent works in it: footer, and saved with the session.
   await x.fire("tool_call", { input: { command: pair } });
@@ -664,11 +668,12 @@ test("several notebooks at once: a footer line each, in file order, recent ones 
   expect(await toolResult!({ toolCallId: "t2", content: [] }, undefined)).toBeUndefined();
 
   // After three prompts without work in prep.py, it drops to an outline; nb.py, worked in just now, stays in full.
-  let later = "";
-  for (let i = 0; i < 3; i++) later = (await x.prompt())?.content ?? later;
-  expect(later).toMatch(/=== \/w\/nb\.py \(current;/u);
-  expect(later.match(/ {2}Hbol: defines mo, time\n/gu)).toHaveLength(1);
-  expect(later).toContain("the others are outlines");
+  let later: any;
+  for (let i = 0; i < 3; i++) later = await x.prompt() ?? later;
+  const frame = later?.details?.context?.frame;
+  expect(frame.notebooks[0].lines.join("\n")).toMatch(/=== \/w\/nb\.py \(current;/u);
+  expect(frame.notebooks.flatMap((block: any) => block.lines).filter((line: string) => line === "  Hbol: defines mo, time")).toHaveLength(1);
+  expect(frame.header.join("\n")).toContain("the others are outlines");
   await x.fire("session_shutdown");
   expect(x.statuses.get("marimo")).toBeUndefined();
   expect(x.statuses.get("marimo-2")).toBeUndefined();
@@ -803,6 +808,94 @@ class NativeChild extends EventEmitter {
   finish() { this.emit("close", 0, null); }
 }
 
+test.each(["approval", "acquire", "immediately before spawn"])("cell apply rejects a live target replaced during %s, before the execution snapshot refreshes", async phase => {
+  const x = setup();
+  const original = MarimoWatcher.prototype.followed;
+  let replacement: Followed | undefined;
+  const followed = vi.spyOn(MarimoWatcher.prototype, "followed").mockImplementation(function (this: MarimoWatcher) {
+    return replacement ? [replacement] : original.call(this);
+  });
+  const entered = Promise.withResolvers<void>();
+  const approve = Promise.withResolvers<void>();
+  const spawn = vi.fn((_command, args: string[]) => {
+    const child = new NativeChild();
+    queueMicrotask(() => {
+      child.stdout.write(args.includes("--help") ? "--url --session --code-file --stream" : "Help on package marimo._code_mode:\n    get_context(\n");
+      child.finish();
+    });
+    return child as unknown as ChildProcess;
+  });
+  let replace: () => void;
+  let checkAtSpawn = false;
+  const host = new ExecutionHost({
+    spawn,
+    observerFactory: () => {
+      if (checkAtSpawn) replace();
+      return { start() {}, stop() {}, snapshot: () => ({ connection: "connected" as const }) };
+    },
+  });
+  executionBoundary.host = host;
+  let view: any;
+  try {
+    const nb = await followedNotebook(x); view = nb.view;
+    await x.fire("before_agent_start");
+    replace = () => {
+      const f = nb.f as Followed;
+      if (phase === "approval") replacement = { ...f, attachment: { ...f.attachment, sessionId: "new-consumer" } };
+      else if (phase === "acquire") replacement = { ...f, attachment: { ...f.attachment, pairSessionId: "new-pair-id" } };
+      else {
+        const notebook = new NotebookState();
+        notebook.ready = true;
+        replacement = { ...f, notebook };
+      }
+    };
+    const id = "cell-apply";
+    const registered = x.tools.get("marimo_execute");
+    const native = {
+      ...registered,
+      execute(callId: string, params: ExecuteParams, signal?: AbortSignal) {
+        const result = registered.execute(callId, params, signal);
+        // Native execute has suspended at acquireTarget.
+        if (phase === "acquire" && params.code !== CODE_MODE_HELP) replace();
+        return result;
+      },
+    };
+    const beforeToolCall: ToolCallHooks["beforeToolCall"] = async ({ args }) => {
+      if ((args as ExecuteParams).code === CODE_MODE_HELP) return;
+      checkAtSpawn = phase === "immediately before spawn";
+      if (phase !== "approval") return;
+      entered.resolve();
+      await approve.promise;
+    };
+    let calls = 0;
+    const ctx = {
+      ...x.ctx,
+      executeTool: (name: string, args: Record<string, unknown>) => runToolCall({ type: "toolCall", id: `${id}/${++calls}`, name, arguments: args }, {
+        tools: [native], context: { messages: [] }, assistantMessage: {} as Parameters<typeof runToolCall>[1]["assistantMessage"], beforeToolCall,
+      }),
+    };
+    const cell = nb.f.notebook.cells.get("Hbol");
+    const pending = x.tools.get("marimo_cells").execute(id, {
+      action: "apply", notebook: "nb.py", changes: [{ kind: "edit", cell: cell.id, expectedHash: sourceHash(cell.code), code: "x = 1" }],
+    }, undefined, undefined, ctx);
+    if (phase === "approval") {
+      await Promise.race([entered.promise, pending]);
+      replace();
+      approve.resolve();
+    }
+    const result = await pending;
+    expect(calls).toBe(2);
+    expect(replacement).toBeDefined();
+    expect(result.content[0].text).toContain("Notebook changes not submitted.");
+    // Only the CLI capability probe and the required help call should spawn.
+    expect(spawn.mock.calls.map(([, args]) => args.includes("--help"))).toEqual([true, false]);
+  } finally {
+    approve.resolve();
+    followed.mockRestore();
+    view?.dispose(); await x.fire("session_shutdown"); host.dispose(); executionBoundary.host = undefined;
+  }
+});
+
 test("native dispatch checks the live watcher when the ready document outlives its cached attachment", async () => {
   const x = setup();
   const original = MarimoWatcher.prototype.followed;
@@ -843,17 +936,11 @@ test("native dispatch checks the live watcher when the ready document outlives i
   }
 });
 
-test("native dispatch publishes at acceptance, not selection, observation or completion", async () => {
-  class Child extends EventEmitter {
-    pid = 123;
-    stdin = new PassThrough(); stdout = new PassThrough(); stderr = new PassThrough();
-    kill = vi.fn(() => true);
-    finish() { this.emit("close", 0, null); }
-  }
-  const children: Child[] = [];
+test("native dispatch ignores shell lookalikes but still engages, publishes and reports unrun changes", async () => {
+  const children: NativeChild[] = [];
   const host = new ExecutionHost({
     spawn: (_command, args) => {
-      const child = new Child();
+      const child = new NativeChild();
       if (args.includes("--help")) queueMicrotask(() => { child.stdout.write("--url --session --code-file --stream"); child.finish(); });
       else children.push(child);
       return child as unknown as ChildProcess;
@@ -867,9 +954,15 @@ test("native dispatch publishes at acceptance, not selection, observation or com
   try {
     const nb = await followedNotebook(x); view = nb.view;
     const a = view.actions;
-    // Existing engagement bookkeeping is distinct from a dispatch signal.
-    await x.fire("tool_call", { input: { command: pair } });
     await x.fire("before_agent_start");
+    const params = { notebook: "nb.py", code: `# execute-code.sh --url ${SERVER} --file nb.py \nprint(1)`, yield_ms: 0 };
+    const toJSON = vi.fn(() => params);
+    const input = { ...params, toJSON };
+    for (const toolName of ["marimo_cells", "marimo_execute"]) {
+      await x.fire("tool_call", { toolName, toolCallId: "call", input });
+    }
+    expect(toJSON).not.toHaveBeenCalled();
+    expect(a.followed()[0].engaged).toBe(false);
     const { notebookKey } = await import("../src/ui/identity.js");
     const seen: unknown[] = [];
     a.onAgentTarget(() => seen.push(a.agentTarget()));
@@ -883,9 +976,30 @@ test("native dispatch publishes at acceptance, not selection, observation or com
     await tool("marimo_watch", { notebook: "nb.py" });
     await tool("marimo_execution", { action: "status" });
     expect(a.agentTarget()).toBeUndefined();
-    const first = await tool("marimo_execute", { notebook: "nb.py", code: "print(1)", yield_ms: 0 });
+    const first = await tool("marimo_execute", params);
     expect(first.details.state).toBe("running");
+    expect(a.followed()[0].engaged).toBe(true);
     expect(a.agentTarget()).toEqual({ seq: 1, key: notebookKey(nb.f) });
+    nb.f.notebook.agentChanges.set("Hbol", { kind: "edited", before: "", at: Date.now() });
+    nb.f.notebook.cells.get("Hbol")!.lastRunCode = "old";
+    const [toolResult] = x.handlers.get("tool_result")!;
+    const content = [{ type: "text", text: "native output" }];
+    expect(await toolResult!({ toolName: "marimo_cells", toolCallId: "cells", input, content }, undefined)).toBeUndefined();
+    const feedback = await toolResult!({ toolName: "marimo_execute", toolCallId: "call", input, content }, undefined);
+    expect(feedback).toMatchObject({ content: [...content, { type: "text", text: expect.stringContaining("1 cell you changed has not run") }] });
+    for (const [root, run] of [["save", []], ["selected", ["Hbol"]]] as const) {
+      const cell = nb.f.notebook.cells.get("Hbol")!;
+      cell.code += " "; // A new unrun source state must be reported once per operation.
+      const cellInput = { action: "apply", changes: [], run };
+      await x.fire("tool_call", { toolName: "marimo_cells", toolCallId: root, input: cellInput });
+      expect(await toolResult!({ toolName: "marimo_execute", toolCallId: `${root}/native`, input, content }, undefined)).toBeUndefined();
+      const result = await toolResult!({ toolName: "marimo_cells", toolCallId: root, input: cellInput, content }, undefined);
+      const note = result!.content[1]!.text;
+      expect(note).toContain("1 cell you changed has not run");
+      expect(note).toContain("old output (or none)");
+      expect(note).not.toMatch(/ctx\.run_cell|Run it|Run them/u);
+    }
+    expect(toJSON).not.toHaveBeenCalled();
     await until(() => children.length === 1);
     children[0]!.finish();
     await until(() => host.get(first.details.owner, first.details.id).state === "succeeded");

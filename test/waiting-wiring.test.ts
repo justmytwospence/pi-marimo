@@ -67,7 +67,7 @@ function setup(select?: (title: string, options: string[]) => string | undefined
     onTerminalInput: () => () => undefined,
     getEditorText: () => "",
   };
-  const ctx = { cwd: "/w", mode, isIdle: () => true, ui, sessionManager: { getSessionId: () => "waiting-session", getBranch: () => entries, getLeafId: () => entries.at(-1)?.id ?? null } };
+  const ctx = { cwd: "/w", mode, isIdle: () => true, ui, sessionManager: { getSessionId: () => "waiting-session", getBranch: () => entries, buildContextEntries: () => entries, getLeafId: () => entries.at(-1)?.id ?? null } };
   piMarimo(pi as never);
   const fire = async (name: string, event: unknown = {}) => { let result: unknown; for (const h of handlers.get(name) ?? []) result = await h(event, ctx); return result; };
   const live = () => [...statuses].filter(([k, v]) => v !== undefined && k.startsWith("marimo") && k !== "marimo-lens").sort(([a], [b]) => a.localeCompare(b)).map(([, v]) => v);

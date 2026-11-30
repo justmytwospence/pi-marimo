@@ -13,7 +13,7 @@ pi-marimo is an extension for the [Pi](https://pi.dev) coding agent. Your agent 
 - **The notebook beside the chat.** `ctrl+'` docks an outline of sections and cells, and the selected cell's output, error and code.
 - **Real outputs in the terminal.** Tables you can page, sort, search and filter; Matplotlib, Vega-Lite and live Plotly charts on Kitty-graphics terminals; widgets you drive with keys or the mouse.
 - **What runs, as it runs.** A spinner and elapsed time, the dataflow around the selected cell, the run chain, and errors with their tracebacks.
-- **The agent knows the notebook.** Each prompt carries the notebook's current state: cells, what they define, what is stale or broken.
+- **The agent knows the notebook.** Prompt-time state updates describe cells, definitions and what is stale or broken; after a baseline, unchanged state need not be repeated.
 - **What the agent changed, and undo.** Changed cells are marked, with a diff, the cells it reruns, and `u` to revert.
 - **A native pair agent.** On marimo's host protocol, Pi attaches as an agent and receives the notebook's messages.
 

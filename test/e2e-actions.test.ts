@@ -4,8 +4,13 @@
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
+import { CellOperations, CODE_MODE_HELP } from "../src/cells.js";
+import { sourceHash } from "../src/core/cell-operation.js";
 import { EditCellService } from "../src/core/edit-cell.js";
+import { ExecutionHost } from "../src/core/execution.js";
 import { ExecutionWaveObserver } from "../src/core/execution-observer.js";
+import { NotebookState } from "../src/core/notebook.js";
+import type { ExecuteParams } from "../src/executions.js";
 import { PackageClient } from "../src/core/packages.js";
 import type { CellOutput } from "../src/core/output.js";
 import { callFunction, fileText } from "../src/core/table-rpc.js";
@@ -396,6 +401,82 @@ async with cm.get_context() as ctx:
   } finally {
     editor?.dispose();
   }
+}, 120_000);
+
+test.skipIf(!live)("guarded cell batch uses the CLI, leaves a save-only cell, and rejects stale observed source", async () => {
+  const { fixture, followed } = await startNotebook("guarded-fixture.py", SAVE_NOTEBOOK);
+  const nb = followed.notebook;
+  const original = nb.ordered()[0]!;
+  const originalCode = original.code;
+  const host = new ExecutionHost();
+  onTestFinished(() => host.dispose());
+  const operations = new CellOperations({ select: () => selected, followed: () => [selected], engage: () => {} });
+  let selected = followed;
+  let parent = "apply";
+  const command = process.env.PI_MARIMO_LIVE_MARIMO?.split(" ").filter(Boolean) ?? ["marimo"];
+  const codes: string[] = [];
+  const ctx: Parameters<CellOperations["execute"]>[2] = {
+    async executeTool(name, args, options) {
+      expect(name).toBe("marimo_execute");
+      const p = args as ExecuteParams;
+      const id = `fixture-execution-${codes.length + 1}`;
+      const toolCall = { type: "toolCall" as const, id: `${parent}/${codes.length + 1}`, name, arguments: p };
+      const guard = operations.guardNativeCall(toolCall.id, p, options?.signal);
+      codes.push(p.code);
+      const target = { ...followed.attachment, canonicalPath: followed.canonicalPath ?? followed.attachment.path };
+      const owner = { sessionId: "e2e-session", anchorId: id };
+      host.start({ id, owner, target, label: p.label!, command, cwd: fixture.dir, code: p.code, subscribed: false, isCurrent: () => guard?.(target) === true });
+      const details = await host.waitForResult(id, 20_000, options?.signal) ?? host.get(owner, id);
+      return { toolCall, result: { details, content: [{ type: "text", text: [details.stdout, details.stderr, ...details.errors].join("\n") }] }, isError: false, durationMs: 1 };
+    },
+  };
+  // Attribution intentionally ignores document transactions during the 1.5 s
+  // replay window after kernel-ready. Exercise the normal live path.
+  await new Promise(resolve => setTimeout(resolve, 1600));
+  const fresh = "save_probe = 2\nsave_probe";
+  const unused = 'raise RuntimeError("unselected cell ran")';
+  const result = await operations.execute(parent, {
+    action: "apply", changes: [
+      { kind: "edit", cell: original.id, expectedHash: sourceHash(originalCode), code: fresh },
+      { kind: "create", key: "saved_only", code: unused, after: original.id },
+    ], run: [original.id],
+  }, ctx, fixture.signal);
+  expect(result.content[0]?.text, JSON.stringify(result.details)).toContain("Confirmed source effects");
+  expect(result.details.state, result.content[0]?.text).toBe("succeeded");
+  expect(result.details.sourceEffects).toEqual([
+    { kind: "edit", id: original.id, hash: sourceHash(fresh) },
+    { kind: "create", key: "saved_only", id: expect.any(String), hash: sourceHash(unused) },
+  ]);
+  expect(codes).toHaveLength(2);
+  expect(codes[0]).toBe(CODE_MODE_HELP);
+  const created = await until(() => nb.ordered().find(cell => cell.code === unused));
+  await until(() => scalarResult(original.output) === "2" && original.status === "idle");
+  expect(nb.order.indexOf(created.id)).toBe(nb.order.indexOf(original.id) + 1);
+  expect(created.hideCode).toBe(false);
+  expect(created.output).toBeUndefined();
+  expect(nb.agentChanges.get(original.id)?.kind).toBe("edited");
+  expect(nb.agentChanges.get(created.id)?.kind).toBe("created");
+
+  // Retain the correct IDs/order but simulate a follower that missed one source change.
+  // The stale state passes local hash validation, reaching the actual live precondition.
+  const stale = new NotebookState();
+  const current = nb.ordered().map(({ id, code, name }) => ({ id, code, name }));
+  stale.apply("kernel-ready", { cell_ids: nb.order, codes: current.map(c => c.id === original.id ? originalCode : c.code), names: current.map(c => c.name) });
+  selected = { ...followed, notebook: stale };
+  parent = "stale-apply";
+  const conflict = await operations.execute(parent, {
+    action: "apply", changes: [
+      { kind: "create", key: "must_not_create", code: "unwanted = 1", before: original.id },
+      { kind: "edit", cell: original.id, expectedHash: sourceHash(originalCode), code: "save_probe = 999" },
+    ],
+  }, ctx, fixture.signal);
+  expect(conflict.content[0]?.text, JSON.stringify(conflict.details)).toContain("Confirmed source conflict; no notebook changes applied.");
+  expect(conflict.content[0]?.text).not.toContain("not submitted");
+  expect(conflict.details.sourceEffects).toBeUndefined();
+  expect(codes).toHaveLength(4);
+  expect(nb.ordered().map(cell => cell.code)).toEqual(current.map(cell => cell.code));
+  expect(original.code).toBe(fresh);
+  expect(scalarResult(original.output)).toBe("2");
 }, 120_000);
 
 // Disposable lazy notebook. Leave durable evidence if the unrelated cell ever starts.

@@ -10,6 +10,7 @@ import { CellConsole } from "./console.ts";
 import { progressFromText, type ProgressTask } from "./progress.ts";
 import { type CellOutput, type ConsoleLine, summarizeOutput } from "./output.ts";
 import { type Heading, headingsFromCode, isMarkdownCell, sameCode } from "./markdown.ts";
+import { truncate } from "./io.ts";
 
 /** Ids of the function calls pi-marimo makes (table paging and the like); their results are kept for the caller. */
 export const FUNCTION_CALL_PREFIX = "pi-marimo-fn-";
@@ -117,9 +118,7 @@ export function describeError(output: Record<string, unknown>): { error?: string
   return { error, blocked: error ? undefined : blocked };
 }
 
-export function truncate(text: string, max: number): string {
-  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
-}
+export { truncate };
 
 export class NotebookState {
   order: string[] = [];

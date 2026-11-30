@@ -26,7 +26,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BgBridge } from "./bg.ts";
 import { busy as kernelBusy, KernelHold } from "./core/hold.ts";
-import { ambiguityNote, lensLines, lensStatusText, relativePath, shortWhere, snapshot, STATE_TAG, statusParts, statusText } from "./core/render.ts";
+import { ambiguityNote, lensLines, lensStatusText, relativePath, shortWhere, snapshot, snapshotSections, STATE_TAG, statusParts, statusText } from "./core/render.ts";
+import { captureContext, contextMessage, type ContextMode } from "./core/context.ts";
+import { notebookCompactionContext } from "./core/compaction-context.ts";
 import { captureConnectionDiagnostics, connectionDiagnostics } from "./core/connection-diagnostics.ts";
 import { basename } from "./core/io.ts";
 import { nodeIo } from "./core/node-io.ts";
@@ -34,6 +36,7 @@ import { HeadlessSessions, ownHeadlessSessions } from "./core/headless.ts";
 import { ownExecutions, stripScratchLens } from "./core/execution.ts";
 import { outputLeaves, type CellOutput } from "./core/output.ts";
 import { COMPLETION_MESSAGE, EXECUTIONS_MESSAGE, ExecutionSession, normalizeExecutionConfig, registerExecutionTools } from "./executions.ts";
+import { CellOperations, registerCellOperations } from "./cells.ts";
 import { registerExecutionMessageRenderers } from "./ui/execution-render.ts";
 import { EditCellService, pythonJson, type EditorSession, type SaveReceipt, type ScratchExecute } from "./core/edit-cell.ts";
 import { PackageClient } from "./core/packages.ts";
@@ -98,6 +101,8 @@ export const DEFAULT_CONFIG = {
   maxNotebooks: 8,
   /** Put the notebooks' state in the model's context at each prompt. */
   context: true,
+  /** Append changes rather than repeating full notebook outlines. */
+  contextMode: "changes" as ContextMode,
   /** Run Plotly figures live (hover, zoom) in the view and the transcript; false draws pictures. */
   liveCharts: true,
   view: {
@@ -379,19 +384,20 @@ export default function piMarimo(pi: ExtensionAPI): void {
     const f = watcher?.followed().find((o) => o.attachment.url === url && o.attachment.path === file);
     f?.notebook.apply(op, data);
   };
+  const engageExecution = (f: Followed) => {
+    if (!watcher) return;
+    const before = watcher.engaged().length;
+    watcher.touch([{ url: f.attachment.url, file: f.attachment.path, session: f.attachment.sessionId }]);
+    if (watcher.engaged().length !== before) pi.appendEntry(ENTRY, { engaged: watcher.engaged() });
+    touchedAt.set(f.attachment.path, prompts);
+    publishAgentTarget(f);
+  };
   const executions = new ExecutionSession(pi, {
     followed: () => watcher?.followed() ?? [],
     command: (f, settings, cwd) => executionCommand({ execution: settings.execution, server: config.server }, cwd, ownServers().find(f.attachment.url)),
     // The official CLI uses the already selected session; do not create/retry a mutation on another kernel.
     acquireTarget: async (f) => ({ url: f.attachment.url, sessionId: f.attachment.sessionId, ...(f.attachment.pairSessionId ? { pairSessionId: f.attachment.pairSessionId } : {}) }),
-    engage: (f) => {
-      if (!watcher) return;
-      const before = watcher.engaged().length;
-      watcher.touch([{ url: f.attachment.url, file: f.attachment.path, session: f.attachment.sessionId }]);
-      if (watcher.engaged().length !== before) pi.appendEntry(ENTRY, { engaged: watcher.engaged() });
-      touchedAt.set(f.attachment.path, prompts);
-      publishAgentTarget(f);
-    },
+    engage: engageExecution,
     onChange: () => schedule(),
     agentBusy: () => ctxRef?.isIdle() === false,
   });
@@ -410,8 +416,14 @@ export default function piMarimo(pi: ExtensionAPI): void {
     onTrouble: (t, error) => ctxRef?.ui.notify(`marimo: could not attach Pi to ${basename(t.path)} for notebook messages (${error.message}); retrying`, "warning"),
     onDetached: (t) => ctxRef?.ui.notify(`marimo: detached from ${basename(t.path)} in marimo; /marimo attach reattaches`, "info"),
   });
+  const cellOperations = new CellOperations({
+    select: selector => executions.resolveNotebook(selector),
+    followed: () => watcher?.followed() ?? [],
+    engage: engageExecution,
+  });
   registerExecutionMessageRenderers(pi, COMPLETION_MESSAGE, EXECUTIONS_MESSAGE);
-  registerExecutionTools(pi, executions);
+  registerExecutionTools(pi, executions, (id, params, signal) => cellOperations.guardNativeCall(id, params, signal));
+  registerCellOperations(pi, cellOperations);
   const executionActivity = (f: Followed) => {
     const activity = executions.activity(f);
     return { ...activity, detail: activity.detail.filter(part => part !== "executing Python" || !kernelBusy(f)) };
@@ -914,6 +926,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
   };
 
   pi.on("session_start", async (_event, ctx) => {
+    cellOperations.clearKernelInspections();
     agentTarget = undefined;
     targetSeq = 0;
     viewStates.clear();
@@ -950,6 +963,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async () => {
+    cellOperations.clearKernelInspections();
     executions.shutdown();
     pairInbox.dispose();
     headless.onMessage = undefined;
@@ -1011,22 +1025,38 @@ export default function piMarimo(pi: ExtensionAPI): void {
     executions.update(watcher.followed());
     const activeExecutions = executions.beforeTurn();
     const runningPaths = watcher.followed().filter(f => kernelBusy(f) || executionActivity(f).running).map(f => f.canonicalPath ?? f.attachment.path);
-    const text = entries.length ? withExecutionHint(snapshot(entries, { refresh: "prompt" }), runningPaths) : "";
+    const runningHint = runningPaths.length ? `To resume when notebook work finishes, use marimo_watch with its notebook path: ${runningPaths.join(", ")}. Read results with marimo_execution; do not poll a busy kernel with Python.` : "";
+    const frame = captureContext(snapshotSections(entries, { refresh: "prompt", runningTime: "started" }), note, [activeExecutions, runningHint].filter(Boolean).join("\n"));
     // `context: false` affects automatic snapshots, not real tool results or completion messages.
-    const state = config.context !== false && (text || note || activeExecutions) ? [text, note, activeExecutions].filter(Boolean).join("\n") : undefined;
-    // The state is taken: the agent's changes and the user's widget values before this prompt are no longer new.
+    const state = config.context !== false ? contextMessage(frame, ctx.sessionManager.buildContextEntries(), config.contextMode === "full" ? "full" : "changes") : undefined;
     // A completion follow-up resumes the same request, so the agent's changes stay marked.
     if (clearsAgentChanges(event)) for (const f of watcher.followed()) f.notebook.markPrompt();
-    if (!state || state === lastStateText(ctx.sessionManager.getBranch() as never)) return undefined;
-    return { message: { customType: MESSAGE_TYPE, content: state, display: false } };
+    if (!state) return undefined;
+    return { message: { customType: MESSAGE_TYPE, ...state, display: false } };
   });
+
+  pi.on("session_before_compact", (event) => {
+    if (!watcher || config.context === false) return;
+    const sections = snapshotSections(stateEntries(true), { refresh: "prompt", runningTime: "started" });
+    const notebooks = sections.notebooks.map(block => ({ identity: block.lines[0] ?? block.key, lines: block.lines }));
+    const facts = notebookCompactionContext(notebooks, executions.compactionRecords());
+    if (!facts) return;
+    const messages = event.preparation.isSplitTurn ? event.preparation.turnPrefixMessages : event.preparation.messagesToSummarize;
+    messages.push({ role: "custom", customType: "pi-marimo-compaction-facts", content: facts, display: false, timestamp: Date.now() });
+  });
+
+  // Native execution engages its selected notebook directly. Python and cell source are not shell commands.
+  const shellTargets = (event: { toolName: string; input?: unknown }) =>
+    event.toolName === "marimo_cells" || event.toolName === "marimo_execute" ? [] : pairTargets(JSON.stringify(event.input ?? {}));
 
   // The notebook this session's agent works in (through marimo-pair) becomes current for this
   // session, whatever other sessions or the browser do. Nested calls (codemode) arrive here too.
   // A call that could mean several followed notebooks counts for none: say so on the result of the
   // top-level call (a codemode script's, for its nested calls), naming the flags for each.
+  const cellOperationRoots = new Set<string>();
   pi.on("tool_call", async (event) => {
-    const targets = pairTargets(JSON.stringify(event.input ?? {}));
+    if (event.toolName === "marimo_cells") cellOperationRoots.add(event.toolCallId.split("/")[0]!);
+    const targets = shellTargets(event);
     if (!targets.length || !watcher) return undefined;
     const owner = watcher;
     // A marimo-pair call at a server whose notebook is open in no browser: open it here first (no browser needed).
@@ -1070,7 +1100,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
   let pairHinted = false;
   const lastUnrun = new Map<string, string>();
   /** Which cells the agent changed in notebooks it worked in this prompt have not run (said once per set). */
-  const unrunNote = async (): Promise<string | undefined> => {
+  const unrunNote = async (neutral: boolean): Promise<string | undefined> => {
     const touched = () => (watcher?.followed() ?? []).filter((f) => touchedAt.get(f.attachment.path) === prompts);
     if (!touched().some((f) => f.notebook.agentChanges.size)) return undefined;
     // A run started in the same call reports its queued cells a moment after the call returns.
@@ -1085,7 +1115,8 @@ export default function piMarimo(pi: ExtensionAPI): void {
       const names = cells.map((c) => (c.name !== "_" ? c.name : c.id));
       const list = names.length > 10 ? `${names.slice(0, 10).join(", ")} and ${names.length - 10} more` : names.join(", ");
       const one = cells.length === 1;
-      lines.push(`pi-marimo: in ${basename(f.attachment.path)}, ${one ? "1 cell you changed has" : `${cells.length} cells you changed have`} not run since: ${list}. The user sees ${one ? "its" : "their"} old output (or none) until ${one ? "it runs" : "they run"}. Run ${one ? "it" : "them"} with ctx.run_cell unless that is slow; if you leave ${one ? "it" : "them"}, tell the user.`);
+      const evidence = `pi-marimo: in ${basename(f.attachment.path)}, ${one ? "1 cell you changed has" : `${cells.length} cells you changed have`} not run since: ${list}. The user sees ${one ? "its" : "their"} old output (or none) until ${one ? "it runs" : "they run"}.`;
+      lines.push(neutral ? evidence : `${evidence} Run ${one ? "it" : "them"} with ctx.run_cell unless that is slow; if you leave ${one ? "it" : "them"}, tell the user.`);
     }
     return lines.length ? lines.join("\n") : undefined;
   };
@@ -1093,7 +1124,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
   pi.on("tool_result", async (event) => {
     const root = event.toolCallId.split("/")[0]!;
     const nested = event.toolCallId.includes("/");
-    const viaBash = pairTargets(JSON.stringify(event.input ?? {})).length > 0;
+    const viaBash = shellTargets(event).length > 0;
     const pairCall = viaBash || event.toolName === "marimo_execute";
     let changed = false;
     const content = event.content.map((c) => {
@@ -1108,13 +1139,14 @@ export default function piMarimo(pi: ExtensionAPI): void {
         pairHinted = true;
         owe(root, PAIR_HINT);
       }
-      owe(root, await unrunNote());
+      owe(root, await unrunNote(cellOperationRoots.has(root)));
     }
     const structured = event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {};
     if (nested) return changed ? { content, ...structured } : undefined;
     const notes = [...(ambiguous.has(root) ? [ambiguous.get(root)!] : []), ...(owed.get(root) ?? [])];
     ambiguous.delete(root);
     owed.delete(root);
+    cellOperationRoots.delete(root);
     if (!notes.length && !changed) return undefined;
     return { content: [...content, ...notes.map((text) => ({ type: "text" as const, text }))], ...structured };
   });

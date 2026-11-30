@@ -8,6 +8,7 @@ Settings live in `marimo.json`.
 {
   "maxNotebooks": 8,
   "context": true,
+  "contextMode": "changes",
   "liveCharts": true,
   "view": {
     "code": "open", "outputs": false, "split": false, "autoSplit": true,
@@ -29,6 +30,7 @@ Settings live in `marimo.json`.
 |---|---|---|
 | `maxNotebooks` | `8` | notebooks followed at once in auto mode (1 to 32) |
 | `context` | `true` | put the notebooks' state in the agent's context |
+| `contextMode` | `"changes"` | append state changes after a baseline; `"full"` sends full updates for compatibility or debugging |
 | `liveCharts` | `true` | run Plotly charts live; `false` draws pictures |
 | `view.code` | `"open"` | cells' code open, or `"folded"` to its first line |
 | `view.outputs` | `false` | start with the whole section in the detail |

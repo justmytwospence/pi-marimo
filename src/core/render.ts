@@ -1,8 +1,11 @@
 // Text views of a NotebookState: a one-line status for footers and status lines,
 // and the compact state block injected into the agent's context.
 
-import { basename } from "./io.ts";
-import { type Cell, NotebookState, truncate } from "./notebook.ts";
+import { snapshotNotebookKey, STATE_TAG } from "./context.ts";
+import { basename, truncate } from "./io.ts";
+import type { Cell, NotebookState } from "./notebook.ts";
+
+export { snapshotNotebookKey, STATE_TAG } from "./context.ts";
 
 export interface Attachment {
   url: string;
@@ -12,8 +15,6 @@ export interface Attachment {
   /** The session id `marimo pair execute --session` takes, when marimo reports one apart from `sessionId`. */
   pairSessionId?: string;
 }
-
-export const STATE_TAG = "marimo_notebook_state";
 
 export function elapsed(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -205,6 +206,8 @@ export interface SnapshotOptions {
   /** Above this many cells, quiet code cells of the current notebook are folded into counts. */
   maxCells?: number;
   now?: number;
+  /** Use a fixed UTC start timestamp rather than a changing elapsed time. Defaults to elapsed. */
+  runningTime?: "elapsed" | "started";
 }
 
 export interface SnapshotEntry {
@@ -217,9 +220,21 @@ export interface SnapshotEntry {
   seenSeq?: number;
 }
 
+export interface SnapshotNotebookBlock {
+  key: string;
+  lines: string[];
+}
+
+export interface SnapshotSections {
+  header: string[];
+  notebooks: SnapshotNotebookBlock[];
+  footer: string[];
+}
+
 interface SectionOptions {
   seen: number;
   now: number;
+  runningTime: NonNullable<SnapshotOptions["runningTime"]>;
   maxCells: number;
   /** Deeper headings are left out (for the notebooks that are not current). */
   maxLevel: number;
@@ -242,8 +257,13 @@ function section(nb: NotebookState, attachment: Attachment, current: boolean, o:
 
   const notes = (cell: Cell): string[] => {
     const out: string[] = [];
-    if (cell.status === "running") out.push(`RUNNING${cell.runningSince ? ` ${elapsed(now - cell.runningSince)}` : ""}`);
-    else if (cell.status === "queued" && !queuedCommon) out.push("queued");
+    if (cell.status === "running") {
+      const since = cell.runningSince;
+      const started = o.runningTime === "started" && since !== undefined ? new Date(since) : undefined;
+      const timing = started && Number.isFinite(started.getTime()) ? ` since ${started.toISOString()}`
+        : o.runningTime === "elapsed" && since ? ` ${elapsed(now - since)}` : "";
+      out.push(`RUNNING${timing}`);
+    } else if (cell.status === "queued" && !queuedCommon) out.push("queued");
     if (cell.error) out.push(`ERROR ${cell.error}`);
     if (cell.blocked) out.push("not run: an ancestor failed");
     if (cell.disabled) out.push("disabled");
@@ -315,21 +335,25 @@ function section(nb: NotebookState, attachment: Attachment, current: boolean, o:
  * works in), are in full; the others a short outline (headings down to ##) with
  * the cells that need attention.
  */
-export function snapshot(entries: SnapshotEntry[], options: SnapshotOptions = {}): string {
+export function snapshotSections(entries: SnapshotEntry[], options: SnapshotOptions = {}): SnapshotSections {
   const now = options.now ?? Date.now();
   const shown = entries.map((e, i) => {
     const current = e.current ?? i === 0;
     return { e, current, full: e.full ?? current };
   });
-  const sections = shown.map(({ e, current, full }) => section(e.notebook, e.attachment, current, {
-    seen: e.seenSeq ?? Number.POSITIVE_INFINITY,
-    now,
-    maxCells: full ? options.maxCells ?? 150 : 0,
-    maxLevel: full ? 6 : 2,
+  const notebooks = shown.map(({ e, current, full }) => ({
+    key: snapshotNotebookKey(e.attachment),
+    lines: section(e.notebook, e.attachment, current, {
+      seen: e.seenSeq ?? Number.POSITIVE_INFINITY,
+      now,
+      runningTime: options.runningTime ?? "elapsed",
+      maxCells: full ? options.maxCells ?? 150 : 0,
+      maxLevel: full ? 6 : 2,
+    }),
   }));
   const many = entries.length > 1;
   const outlines = shown.some((s) => !s.full);
-  return [
+  const header = [
     `<${STATE_TAG} notebooks="${entries.length}">`,
     `Live state of the marimo notebook${many ? "s" : ""} connected to Pi, added automatically by pi-marimo (not`,
     ...(options.refresh === "prompt"
@@ -342,7 +366,11 @@ export function snapshot(entries: SnapshotEntry[], options: SnapshotOptions = {}
     "Cells are listed in notebook order under their markdown headings, by cell id. Inspect or change cells",
     "through the marimo-pair skill, not by editing the .py file, passing the flags on each notebook's",
     "marimo-pair line so every call names its notebook.",
-    ...sections.flatMap((lines) => ["", ...lines]),
-    `</${STATE_TAG}>`,
-  ].join("\n");
+  ];
+  return { header, notebooks, footer: [`</${STATE_TAG}>`] };
+}
+
+export function snapshot(entries: SnapshotEntry[], options: SnapshotOptions = {}): string {
+  const { header, notebooks, footer } = snapshotSections(entries, options);
+  return [...header, ...notebooks.flatMap(({ lines }) => ["", ...lines]), ...footer].join("\n");
 }

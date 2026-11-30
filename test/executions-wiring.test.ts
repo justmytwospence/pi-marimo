@@ -218,6 +218,28 @@ test("a busy agent is steered for a failure but not for a plain success", async 
   expect(x.messages[0].delivery).toEqual({ deliverAs: "steer", triggerTurn: true });
 });
 
+test("completion announces new output and stderr without replaying a previously announced prefix", async () => {
+  const x = setup(); x.start(); x.register(); x.setBusy(true);
+  const r = record(await x.tool("marimo_execute", { code: "fit()", yield_ms: 0 }));
+  const child = x.children[0]!;
+  child.stdout.write("first observed estimate: 0.0311 🧪\n");
+  child.stderr.write("first observed warning\n");
+  const status = await x.tool("marimo_execution", { id: r.id });
+  expect(status.content[0].text).toContain("first observed estimate");
+  expect(status.content[0].text).toContain("first observed warning");
+  child.stdout.write("updated estimate: 0.0511 🎯\n");
+  child.stderr.write("new warning: weak model identification\n");
+  child.finish(1); await tick();
+  expect(x.messages).toHaveLength(1);
+  const { content, details } = x.messages[0];
+  expect(content).not.toContain("first observed");
+  expect(content).toContain("updated estimate: 0.0511 🎯");
+  expect(content.split("new warning:")).toHaveLength(2);
+  expect(details.retainedText).toContain("first observed estimate");
+  expect(details.retainedText).toContain("first observed warning");
+  expect(x.host.get(r.owner, r.id).summary).toBe("Python execution failed.");
+});
+
 test("a busy agent is steered for new printed output", async () => {
   const x = setup(); x.start(); x.register();
   x.setBusy(true);
@@ -315,6 +337,63 @@ test("completions are batched even during a busy response, with untouched drafts
   expect(x.messages).toHaveLength(1);
   expect(x.messages[0].details.ids.sort()).toEqual([`pi-marimo-execution:${a.id}`, `pi-marimo-execution:${b.id}`].sort());
   expect(x.messages[0].delivery).toEqual({ deliverAs: "steer", triggerTurn: true });
+});
+
+test("output view pages current streams while busy without claiming them or scheduling a continuation", async () => {
+  const x = setup(); x.start(); x.register(); x.setBusy(true);
+  const r = record(await x.tool("marimo_execute", { code: "long_fit()", yield_ms: 0 }));
+  const child = x.children[0]!;
+  child.stdout.write("a🧪中é end\n");
+  child.stderr.write(" ⚠️ warning\n");
+  const first = await x.tool("marimo_execution", { id: r.id, view: "output", offset: 1, limit: 2 });
+  expect(first.details).toMatchObject({ state: "running", historical: false, outputView: { stream: "stdout", offset: 1, nextOffset: 3, totalRetainedCodePoints: 9, retentionLossBytes: 0 } });
+  expect(first.details).not.toHaveProperty("retainedText");
+  expect(first.content[0].text).toContain("Live retained tail");
+  expect(first.content[0].text).toContain(`marimo_execution({"id":"${r.id}","view":"output","stream":"stdout","offset":3,"limit":2})`);
+  expect(first.content[1]).toEqual({ type: "text", text: "🧪中" });
+  const warning = await x.tool("marimo_execution", { id: r.id, view: "output", stream: "stderr" });
+  expect(warning.content[1].text).toBe(" ⚠️ warning\n");
+  expect(warning.details.outputView.nextOffset).toBeNull();
+  expect(x.host.get(r.owner, r.id)).toMatchObject({ state: "running", delivery: "pending" });
+  expect(x.messages).toEqual([]);
+  expect(x.acquireTarget).toHaveBeenCalledOnce();
+  expect(x.children).toHaveLength(1);
+  child.finish(); await tick();
+  // Detail reads don't mark announced availability; the first terminal delivery
+  // still reports the complete available result.
+  expect(x.messages).toHaveLength(1);
+  expect(x.messages[0].content).toContain("a🧪中é end\n");
+  expect(x.messages[0].content).toContain(" ⚠️ warning\n");
+});
+
+test("terminal output pages leave a held completion pending until normal status claims it", async () => {
+  const x = setup(); x.start(); x.register(); x.setBusy(true);
+  const r = record(await x.tool("marimo_execute", { code: "edit()", yield_ms: 0 }));
+  x.children[0]!.stdout.write("created cell 'a'\n");
+  x.children[0]!.finish(); await tick();
+  const page = await x.tool("marimo_execution", { id: r.id, view: "output", limit: 2 });
+  expect(page.content[1].text).toBe("cr");
+  expect(x.host.get(r.owner, r.id)).toMatchObject({ state: "succeeded", delivery: "pending" });
+  expect(x.messages).toEqual([]);
+  expect(record(await x.tool("marimo_execution", { id: r.id })).delivery).toBe("delivered");
+  x.setBusy(false); x.manager.settled(); await tick();
+  expect(x.messages).toEqual([]);
+});
+
+test("invalid output requests fail before any execution or subscription action", async () => {
+  const x = setup(); x.start(); x.register();
+  await expect(x.tool("marimo_execution", { view: "output" })).rejects.toThrow(/requires an execution id/);
+  for (const offset of [-1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    await expect(x.tool("marimo_execution", { id: "x", view: "output", offset })).rejects.toThrow(/offset/);
+  }
+  for (const limit of [-1, 0, 1.5, Infinity, 16_385]) {
+    await expect(x.tool("marimo_execution", { id: "x", view: "output", limit })).rejects.toThrow(/limit/);
+  }
+  await expect(x.tool("marimo_execution", { action: "unsubscribe", id: "x", view: "output" })).rejects.toThrow(/read-only/);
+  expect(x.acquireTarget).not.toHaveBeenCalled();
+  expect(x.spawns).toEqual([]);
+  expect(x.entries).toEqual([]);
+  expect(x.messages).toEqual([]);
 });
 
 test("status/unsubscribe public aliases share tool ownership and never interrupt", async () => {
@@ -845,6 +924,40 @@ test("accepted follow-ups stay queued until Pi consumes them, survive reload, an
   expect(record(x.manager.status(r.id)).delivery).toBe("delivered");
   x.rebind(); await tick();
   expect(x.messages).toHaveLength(2);
+});
+
+test("pruned output uses the newest validated terminal raw-branch snapshot after compaction, read-only", async () => {
+  const x = setup("subscribed", { inline: true }); x.start(); x.register();
+  const r = record(await x.tool("marimo_execute", { code: "one official request", label: "Fit diagnostics" }));
+  const saved = (record: ExecutionRecord) => x.persistent("custom", { customType: EXECUTION_ENTRY, data: { version: 1, kind: "snapshot", record } });
+  const terminal = { ...r, stdout: "0.0318 ± 0.0042 🧪\n", stderr: "last retained warning\n", stdoutOmittedBytes: 23 };
+  saved(terminal);
+  saved({ ...terminal, stdout: "x".repeat(16_385) });
+  saved({ ...terminal, state: "running", stdout: "not terminal" });
+  const id = (name: string) => `${r.id}-${name}`;
+  saved({ ...terminal, id: id("foreign"), owner: { ...r.owner, sessionId: "another-chat" } });
+  saved({ ...terminal, id: id("abandoned"), owner: { ...r.owner, anchorId: "abandoned-branch" } });
+  saved({ ...terminal, id: id("nonterminal"), state: "running" });
+  x.persistent("compaction", { firstKeptEntryId: x.entries.at(-1)!.id, summary: "Earlier work is summarized." });
+  x.host.restore(Array.from({ length: 100 }, (_, i) => ({ ...r, id: `later-${i}`, owner: { ...r.owner, anchorId: "unrelated-branch" }, endedAt: r.endedAt! + i + 1 })));
+  expect(() => x.host.get(r.owner, r.id)).toThrow();
+  const count = x.entries.length;
+  const first = await x.tool("marimo_execution", { id: r.id, view: "output", limit: 6 });
+  expect(first.content[1].text).toBe("0.0318");
+  expect(first.details).toMatchObject({ historical: true, state: "succeeded", outputView: { retentionLossBytes: 23, nextOffset: 6 } });
+  const next = await x.tool("marimo_execution", { id: r.id, view: "output", offset: 6 });
+  expect(first.content[1].text + next.content[1].text).toBe(terminal.stdout);
+  await expect(x.tool("marimo_execution", { id: r.id, view: "output", offset: 1_000 })).rejects.toThrow(/offset exceeds/);
+  for (const invalid of [id("foreign"), id("abandoned"), id("nonterminal"), id("unknown")]) {
+    await expect(x.tool("marimo_execution", { id: invalid, view: "output" })).rejects.toThrow(/Unknown marimo execution in this session\/branch/);
+  }
+  await expect(x.tool("marimo_execution", { action: "unsubscribe", id: r.id })).rejects.toThrow(/Unknown marimo execution/);
+  expect(x.manager.compactionRecords()).toEqual([]);
+  expect(x.entries).toHaveLength(count);
+  expect(x.children).toHaveLength(1);
+  expect(x.messages).toHaveLength(0);
+  x.entries = x.entries.filter(e => e.id !== r.owner.anchorId);
+  await expect(x.tool("marimo_execution", { id: r.id, view: "output" })).rejects.toThrow(/Unknown marimo execution/);
 });
 
 test("bounded native output reports omitted bytes in status and completion text", async () => {

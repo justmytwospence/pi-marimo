@@ -1,0 +1,41 @@
+{
+  "notebook": {
+    "path": "/tmp/synthetic/heat-transfer.py",
+    "url": "http://127.0.0.1:2818",
+    "sessionId": "fixture-kernel",
+    "cells": 100,
+    "prompts": 20
+  },
+  "execution": {
+    "label": "check heat exchanger residuals",
+    "rows": [
+      "window=003 Tin=311.72 K Tout=304.81 K residual=-0.0731 K RMSE=0.1882 K Δp=2.311 kPa",
+      "window=004 Tin=312.48 K Tout=304.26 K residual=+0.1267 K RMSE=0.2159 K Δp=2.529 kPa",
+      "window=005 Tin=311.90 K Tout=304.17 K residual=-0.0184 K RMSE=0.1038 K Δp=2.241 kPa"
+    ],
+    "rowCount": 120,
+    "warning": "RuntimeWarning: sensor 04 reports intermittent dropout; do not treat fitted uncertainty as calibrated.",
+    "error": "cell q0: ValueError: coefficient table contains a missing setpoint",
+    "blocked": "p3",
+    "conflict": "source conflict; no notebook changes applied"
+  },
+  "fixedTask": {
+    "task": "Inspect a cell, update its coefficient, add a diagnostic, run that diagnostic only, and review the receipt.",
+    "before": [
+      { "modelRequest": true, "tools": [{ "name": "marimo_execute:code_mode_help", "site": "main" }] },
+      { "modelRequest": true, "tools": [{ "name": "marimo_execute:inspect", "site": "main" }] },
+      { "modelRequest": true, "tools": [{ "name": "marimo_execute:edit_create", "site": "main" }] },
+      { "modelRequest": true, "tools": [{ "name": "marimo_execute:run_diagnostic", "site": "main" }] },
+      { "modelRequest": true, "tools": [] }
+    ],
+    "after": [
+      { "modelRequest": true, "tools": [{ "name": "marimo_cells:inspect", "site": "main" }] },
+      { "modelRequest": true, "tools": [
+        { "name": "marimo_cells:apply", "site": "main" },
+        { "name": "marimo_execute:code_mode_help", "site": "helper" },
+        { "name": "marimo_execute:apply_and_run", "site": "helper" }
+      ] },
+      { "modelRequest": true, "tools": [] }
+    ]
+  }
+}

@@ -3,7 +3,7 @@ import { describe, expect, test, vi } from "vitest";
 import { clearsAgentChanges, lastStateText } from "../src/index.js";
 import { editableMarkdown, markdownCellCode, headingsFromCode, isMarkdownCell, mdLiterals } from "../src/core/markdown.js";
 import { NotebookState } from "../src/core/notebook.js";
-import { snapshot, statusParts, shortWhere, statusText } from "../src/core/render.js";
+import { snapshot, snapshotSections, statusParts, shortWhere, statusText } from "../src/core/render.js";
 import { SessionDecoder, SseParser } from "../src/core/sse.js";
 import { normalize, within } from "../src/core/io.js";
 import { parseMode } from "../src/core/watcher.js";
@@ -312,6 +312,34 @@ describe("render", () => {
     expect(text).toContain("## Slow model fit  [bkHC]");
     expect(text).toContain("  PKri: defines z -- ERROR ZeroDivisionError: division by zero");
     expect(text).toContain("Kernel: 1 cell with errors.");
+  });
+
+  test("structured snapshots preserve the original elapsed-time text exactly", () => {
+    const nb = new NotebookState();
+    nb.apply("kernel-ready", { cell_ids: ["a"], codes: ["rate = 1.34"], names: [], configs: [] });
+    nb.apply("cell-op", { cell_id: "a", status: "running", timestamp: 1 });
+    const entries = [{ notebook: nb, attachment }];
+    const expected = [
+      '<marimo_notebook_state notebooks="1">',
+      "Live state of the marimo notebook connected to Pi, added automatically by pi-marimo (not",
+      "written by the user). It is replaced with a fresh copy on every request, so trust this over older reads.",
+      "Cells are listed in notebook order under their markdown headings, by cell id. Inspect or change cells",
+      "through the marimo-pair skill, not by editing the .py file, passing the flags on each notebook's",
+      "marimo-pair line so every call names its notebook.",
+      "",
+      "=== /tmp/pmt/nb.py (current; http://127.0.0.1:2799, session s1) ===",
+      "marimo-pair: --url http://127.0.0.1:2799 --file /tmp/pmt/nb.py",
+      "Kernel: running a.",
+      "  a: rate = 1.34 -- RUNNING 1s",
+      "</marimo_notebook_state>",
+    ].join("\n");
+    expect(snapshot(entries, { now: 2000 })).toBe(expected);
+    const { header, notebooks, footer } = snapshotSections(entries, { now: 2000 });
+    expect([...header, "", ...notebooks[0]!.lines, ...footer].join("\n")).toBe(expected);
+    expect(notebooks[0]!.key).toBe(JSON.stringify([attachment.url, attachment.path, attachment.sessionId]));
+    expect(snapshotSections([{ notebook: nb, attachment: { ...attachment, pairSessionId: "cli-alias", notebookId: "registry-label" } }]).notebooks[0]!.key).toBe(notebooks[0]!.key);
+    expect(snapshot(entries, { now: 3900 })).toContain("RUNNING 2s");
+    expect(snapshot(entries, { now: 3900, runningTime: "started" })).toBe(expected.replace("RUNNING 1s", "RUNNING since 1970-01-01T00:00:01.000Z"));
   });
 
   test("a long queue is counted, not listed", () => {

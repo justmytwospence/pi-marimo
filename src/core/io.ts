@@ -32,6 +32,10 @@ export interface Io {
   sleep(ms: number): Cancellable<void>;
 }
 
+export function truncate(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+}
+
 /** Posix path helpers, enough for comparing absolute notebook paths. */
 export function normalize(path: string, cwd = "/"): string {
   const parts: string[] = [];

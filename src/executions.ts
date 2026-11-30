@@ -4,7 +4,8 @@ import { randomUUID } from "node:crypto";
 import { basename, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { ownExecutions, type ExecutionActivity, type ExecutionHost, type ExecutionOwner, type ExecutionRecord, type ExecutionTarget } from "./core/execution.ts";
+import { MAX_RETAINED_BYTES, MAX_RETAINED_LINES, ownExecutions, type ExecutionActivity, type ExecutionHost, type ExecutionOwner, type ExecutionRecord, type ExecutionTarget } from "./core/execution.ts";
+import { DEFAULT_OUTPUT_LIMIT, MAX_OUTPUT_LIMIT, executionOutputCall, formatExecutionReceipt, readExecutionOutput, type OutputStream } from "./core/execution-receipt.ts";
 import { hasNews, shownMark } from "./core/novelty.ts";
 import { sameServer } from "./core/touch.ts";
 import type { Followed } from "./core/watcher.ts";
@@ -76,17 +77,6 @@ const sameKernel = (a: ExecutionTarget, b: ExecutionTarget): boolean => sameTarg
 const reply = (text: string, details: Record<string, unknown>): ExecutionReply => ({ content: [{ type: "text", text }], details });
 const offNotice = "Automatic continuation is disabled by completion.mode=off.";
 
-function outputTail(name: string, text: string, omitted: number, limit?: number): string {
-  const tail = limit === undefined ? text : Array.from(text).slice(-limit).join("");
-  const missing = omitted + Buffer.byteLength(text) - Buffer.byteLength(tail);
-  return text || missing ? `\n${name}${missing ? ` (${missing} earlier bytes omitted)` : ""}:\n${tail}` : "";
-}
-/** Completion details, bounded in aggregate as well as per host tail. */
-function completionBody(batch: ExecutionRecord[]): string {
-  const body = batch.map(r => `${r.id}: ${r.label} · ${r.state}\n${r.target.canonicalPath}\n${r.summary ?? ""}${r.errors.length ? `\nNew notebook errors:\n${r.errors.join("\n").slice(-2048)}` : ""}${r.blocked.length ? `\nBlocked cells: ${r.blocked.join(", ").slice(-1024)}` : ""}${outputTail("stdout", r.stdout, r.stdoutOmittedBytes, 4096)}${outputTail("stderr", r.stderr, r.stderrOmittedBytes, 4096)}`).join("\n\n");
-  return `${body.length > 22_000 ? "Some details omitted; use marimo_execution with an ID for its result.\n" : ""}${body.slice(-22_000)}\n\nA native CLI success confirms only its Python request, not every downstream notebook cell. Other work in the same kernel may still be busy; inspect new notebook errors/blocked cells before continuing. Do not retry an unknown outcome automatically.`;
-}
-
 const object = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 /** Session data is untrusted/versioned metadata, not authority to launch or import arbitrary fields. */
 function savedRecord(value: unknown): value is ExecutionRecord {
@@ -105,6 +95,19 @@ function savedRecord(value: unknown): value is ExecutionRecord {
     typeof r.detached === "boolean" && typeof r.stdout === "string" && typeof r.stderr === "string" &&
     [r.stdoutOmittedBytes, r.stderrOmittedBytes].every(n => typeof n === "number" && Number.isFinite(n) && n >= 0) &&
     (r.summary === undefined || typeof r.summary === "string") && strings(r.errors) && strings(r.blocked);
+}
+
+function snapshotRecord(data: unknown, sessionId: string, anchors: ReadonlySet<string>): ExecutionRecord | undefined {
+  const d = object(data);
+  if (d?.version === 1 && d.kind === "snapshot" && savedRecord(d.record) && d.record.owner.sessionId === sessionId && anchors.has(d.record.owner.anchorId)) return d.record;
+}
+
+function boundedStream(text: string): boolean {
+  return Buffer.byteLength(text) <= MAX_RETAINED_BYTES && text.split("\n").length - Number(text.endsWith("\n")) <= MAX_RETAINED_LINES;
+}
+
+function descriptor(r: ExecutionRecord) {
+  return { id: r.id, label: r.label, target: r.target, state: r.state, startedAt: r.startedAt, endedAt: r.endedAt, summary: r.summary, errors: r.errors, blocked: r.blocked, stdoutOmittedBytes: r.stdoutOmittedBytes, stderrOmittedBytes: r.stderrOmittedBytes };
 }
 
 /** The tools and slash aliases share this one session-bound adapter. */
@@ -145,8 +148,9 @@ export class ExecutionSession {
     const records = new Map<string, ExecutionRecord>();
     for (const entry of ctx.sessionManager.getBranch()) {
       if (entry.type === "custom" && entry.customType === EXECUTION_ENTRY) {
-        const data = entry.data as { version?: number; kind?: string; record?: ExecutionRecord; sessionId?: string } | undefined;
-        if (data?.version === 1 && data.kind === "snapshot" && savedRecord(data.record) && data.record.owner.sessionId === this.sessionId && anchors.has(data.record.owner.anchorId)) records.set(data.record.id, data.record);
+        const data = object(entry.data);
+        const record = snapshotRecord(data, this.sessionId, anchors);
+        if (record) records.set(record.id, record);
         if (data?.version === 1 && data.kind === "policy" && data.sessionId === this.sessionId) this.policy = { sessionId: this.sessionId, anchorId: entry.id };
       }
       // Pi persists native sendMessage as custom_message, not message.role=custom.
@@ -231,7 +235,7 @@ export class ExecutionSession {
     // Never dispose the process host, CLI client, or a headless consumer here.
   }
 
-  async execute(params: ExecuteParams, signal?: AbortSignal): Promise<ExecutionReply> {
+  async execute(params: ExecuteParams, signal?: AbortSignal, guard?: (target: ExecutionTarget) => boolean): Promise<ExecutionReply> {
     const { host, ctx, sessionId } = this.requireSession();
     if (!params.code.trim()) throw new Error("code must be nonempty.");
     const ms = params.yield_ms ?? DEFAULT_YIELD_MS;
@@ -243,6 +247,8 @@ export class ExecutionSession {
     const acquired = await this.deps.acquireTarget(f);
     const { pairSessionId: _attached, ...rest } = original;
     const target: ExecutionTarget = { ...rest, url: acquired.url, sessionId: acquired.sessionId, ...(acquired.pairSessionId ? { pairSessionId: acquired.pairSessionId } : {}) };
+    // A nested guard records a specific refusal before a native handle exists.
+    if (guard && !guard(target)) throw new Error("Notebook target or nested arguments changed; nothing was submitted.");
     if (!sameKernel(target, original) || !isCurrent()) throw new Error("Notebook session changed or kernel is busy; nothing was submitted.");
     this.assertNotBusy(f);
     const command = this.deps.command(f, this.config, ctx.cwd);
@@ -252,7 +258,7 @@ export class ExecutionSession {
     this.foreground.add(id);
     let r: ExecutionRecord;
     try {
-      r = host.start({ id, owner, target, code: params.code, label: params.label?.trim() || "Python execution", command: [...command.command], cwd: command.cwd, subscribed, isCurrent: () => isCurrent() && this.anchors().has(owner.anchorId) && !this.records().some(other => other.id !== id && other.kind === "execute" && !terminal(other) && sameTarget(other.target, target)) });
+      r = host.start({ id, owner, target, code: params.code, label: params.label?.trim() || "Python execution", command: [...command.command], cwd: command.cwd, subscribed, isCurrent: () => isCurrent() && (!guard || guard(target)) && this.anchors().has(owner.anchorId) && !this.records().some(other => other.id !== id && other.kind === "execute" && !terminal(other) && sameTarget(other.target, target)) });
     } catch (error) {
       this.foreground.delete(id);
       throw error;
@@ -314,13 +320,30 @@ export class ExecutionSession {
     const { host } = this.requireSession();
     if (id) {
       const r = this.owned(id);
-      // The agent has read the terminal result: a later completion message would only repeat it.
+      // This status announces the terminal result and its evidence path, so claim its pending completion.
       if (!terminal(r) || !r.detached || r.delivery !== "pending" || r.notification === "none") return this.recordReply(r);
       this.claim(host, r);
       return this.recordReply(host.get(r.owner, r.id));
     }
     const records = this.records();
     return reply(`${records.length ? records.map(r => `${r.id}: ${r.label} · ${r.state} · ${r.notification === "none" ? "not subscribed" : "subscribed"} · ${r.target.canonicalPath}`).join("\n") : "No marimo executions in this session/branch."}${this.disabled()}`, { records });
+  }
+
+  /** Read evidence only. Pages never mark an execution shown, claim a result, or rearm delivery. */
+  output(id: string, stream: OutputStream, offset: number, limit: number): ExecutionReply {
+    const current = this.currentRecord(id);
+    const r = current ?? this.savedTerminal(id);
+    if (!r) throw new Error(`Unknown marimo execution in this session/branch: ${id}`);
+    const { text, ...outputView } = readExecutionOutput(r, stream, offset, limit);
+    const end = outputView.nextOffset ?? outputView.totalRetainedCodePoints;
+    const next = outputView.nextOffset === null ? "None (end of retained text)." : `${outputView.nextOffset}; ${executionOutputCall(id, stream, outputView.nextOffset, limit)}`;
+    const header = [`${id}: ${r.label} · ${r.state}${current ? "" : " (saved terminal evidence)"}\n${r.target.canonicalPath}`,
+      `${stream} offset ${offset}–${end} (end exclusive); retained length: ${outputView.totalRetainedCodePoints} Unicode code points.`,
+      `Retention loss: ${outputView.retentionLossBytes} earlier bytes (no longer available).`, `Next offset: ${next}`,
+      terminal(r) ? "" : "Live retained tail; offsets can shift as output arrives.",
+      r.state === "unknown" ? "Do not retry an unknown outcome automatically." : ""].filter(Boolean).join("\n");
+    return { content: [{ type: "text", text: header }, { type: "text", text }],
+      details: { id, label: r.label, notebook: r.target.canonicalPath, state: r.state, startedAt: r.startedAt, endedAt: r.endedAt, outputView, historical: !current } };
   }
 
   /** Current branch records only; no session-history scan or authority change. */
@@ -374,10 +397,31 @@ export class ExecutionSession {
     return this.host && this.sessionId && this.ctx?.sessionManager.getSessionId() === this.sessionId ? this.host.list(this.sessionId, this.anchors()).reverse().sort((a, b) => b.startedAt - a.startedAt) : [];
   }
 
-  private owned(id: string): ExecutionRecord {
+  private currentRecord(id: string): ExecutionRecord | undefined {
+    const { host } = this.requireSession();
     const r = this.records().find(r => r.id === id);
+    return r && host.get(r.owner, id);
+  }
+
+  private owned(id: string): ExecutionRecord {
+    const r = this.currentRecord(id);
     if (!r) throw new Error(`Unknown marimo execution in this session/branch: ${id}`);
-    return this.requireSession().host.get(r.owner, id);
+    return r;
+  }
+
+  private savedTerminal(id: string): ExecutionRecord | undefined {
+    const { ctx, sessionId } = this.requireSession();
+    // Model-visible ancestry may have been compacted. Check ownership against
+    // the raw branch and never import a historical record back into the host.
+    const branch = ctx.sessionManager.getBranch();
+    const anchors = new Set(branch.map(e => e.id));
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const entry = branch[i]!;
+      anchors.delete(entry.id); // An owning anchor must precede its snapshot.
+      if (entry.type !== "custom" || entry.customType !== EXECUTION_ENTRY || object(object(entry.data)?.record)?.id !== id) continue;
+      const r = snapshotRecord(entry.data, sessionId, anchors);
+      if (r && terminal(r) && boundedStream(r.stdout) && boundedStream(r.stderr)) return r;
+    }
   }
 
   resolveNotebook(selector: ExecutionSelector): Followed {
@@ -436,7 +480,8 @@ export class ExecutionSession {
   private recordReply(r: ExecutionRecord): ExecutionReply {
     this.host?.markShown(r.id, shownMark(r));
     const subscribed = r.notification !== "none" && this.config.completion.mode !== "off";
-    return reply(`${r.id}: ${r.label} · ${r.state}\n${r.target.canonicalPath}\n${r.summary ?? ""}${r.errors.length ? `\nNew notebook errors:\n${r.errors.join("\n")}` : ""}${r.blocked.length ? `\nBlocked cells: ${r.blocked.join(", ")}` : ""}${outputTail("stdout", r.stdout, r.stdoutOmittedBytes)}${outputTail("stderr", r.stderr, r.stderrOmittedBytes)}${this.disabled()}`, { ...r, subscribed, notebook: r.target.canonicalPath });
+    const { content, retainedText, outputView } = formatExecutionReceipt(r, { now: Date.now(), notice: this.config.completion.mode === "off" ? offNotice : undefined });
+    return reply(content, { ...r, subscribed, notebook: r.target.canonicalPath, retainedText, outputView });
   }
 
   private persist(r: ExecutionRecord): void {
@@ -493,9 +538,11 @@ export class ExecutionSession {
     if (!batch.length) return;
     const ids = batch.map(r => completionId(r.id));
     const headline = batch.map(r => `${r.id}: ${r.state}`).join("\n");
-    const content = `${headline}\n\n${completionBody(batch)}`;
+    const receipts = batch.map(r => formatExecutionReceipt(r, { announced: host.shownMark(r.id) }));
+    const content = `${headline}\n\n${receipts.map(r => r.content).join("\n\n")}`;
+    const retainedText = receipts.map(r => r.retainedText).join("\n\n");
     try {
-      this.pi.sendMessage({ customType: COMPLETION_MESSAGE, content, display: true, details: { version: 2, ids, executions: batch.map(r => ({ id: r.id, label: r.label, target: r.target, state: r.state, startedAt: r.startedAt, endedAt: r.endedAt, summary: r.summary, errors: r.errors, blocked: r.blocked, stdoutOmittedBytes: r.stdoutOmittedBytes, stderrOmittedBytes: r.stderrOmittedBytes })) } }, { deliverAs: "steer", triggerTurn: true });
+      this.pi.sendMessage({ customType: COMPLETION_MESSAGE, content, display: true, details: { version: 2, ids, executions: batch.map(descriptor), retainedText } }, { deliverAs: "steer", triggerTurn: true });
     } catch {
       // Keep queued metadata recoverable. A host change callback is already queued;
       // block it from retrying indefinitely. beforeTurn/rebind may retry safely.
@@ -510,7 +557,7 @@ export class ExecutionSession {
 }
 
 /** Factory-safe: registration only. ExecutionSession.start initializes the process host. */
-export function registerExecutionTools(pi: Pick<ExtensionAPI, "registerTool">, session: ExecutionSession): void {
+export function registerExecutionTools(pi: Pick<ExtensionAPI, "registerTool">, session: ExecutionSession, guardNativeCall?: (id: string, params: ExecuteParams, signal?: AbortSignal) => ((target: ExecutionTarget) => boolean) | undefined): void {
   const selector = {
     notebook: Type.Optional(Type.String({ description: "Followed notebook's canonical/full path or unambiguous filename" })),
     url: Type.Optional(Type.String({ description: "Server URL to disambiguate the same notebook on different servers" })),
@@ -527,7 +574,7 @@ export function registerExecutionTools(pi: Pick<ExtensionAPI, "registerTool">, s
     name: "marimo_execute", label: "Execute Python", description: "Run Python in a followed marimo notebook's kernel through the official marimo CLI (marimo pair execute): the same scratchpad and code mode as the marimo-pair skill's execute-code.sh, which it replaces while pi-marimo is active. Pass notebook (path or file name) unless you already worked in exactly one. Waits up to 30 s for the result (yield_ms, at most 120000; it stops waiting early when the user sends a message), then returns a supervised execution handle. A subscribed handle reports back before your next step if the run failed or printed something new, otherwise when you finish your turn.",
     promptGuidelines: guidelines,
     parameters: Type.Object({ ...selector, code: Type.String({ minLength: 1 }), label: Type.Optional(Type.String()), subscribe: Type.Optional(Type.Boolean()), yield_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_YIELD_MS, description: "Milliseconds to wait for the result before returning a background handle (default 30000). 0 starts it in the background at once." })) }),
-    execute: (_id, params, signal) => session.execute(params, signal),
+    execute: (id, params, signal) => session.execute(params, signal, guardNativeCall?.(id, params, signal)),
   });
   pi.registerTool({
     ...executionToolRenderers("watch"),
@@ -538,10 +585,25 @@ export function registerExecutionTools(pi: Pick<ExtensionAPI, "registerTool">, s
   });
   pi.registerTool({
     ...executionToolRenderers("execution"),
-    name: "marimo_execution", label: "Execution status", description: "List this session/branch's execution results or inspect one ID. Unsubscribe changes notification intent only; Python is not interrupted.",
+    name: "marimo_execution", label: "Execution status", description: "List this session/branch's executions or inspect one ID. Use view: output to page exact retained stdout or stderr, even while the kernel is busy. Unsubscribe changes notification intent only; Python is not interrupted.",
     promptGuidelines: guidelines,
-    parameters: Type.Object({ action: Type.Optional(Type.Union([Type.Literal("status"), Type.Literal("unsubscribe")])), id: Type.Optional(Type.String()) }),
+    parameters: Type.Object({
+      action: Type.Optional(Type.Union([Type.Literal("status"), Type.Literal("unsubscribe")])), id: Type.Optional(Type.String()),
+      view: Type.Optional(Type.Union([Type.Literal("summary"), Type.Literal("output")], { description: "Default: summary. Output requires an ID and does not claim or change execution state." })),
+      stream: Type.Optional(Type.Union([Type.Literal("stdout"), Type.Literal("stderr")], { description: "Default: stdout." })),
+      offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Zero-based retained Unicode code point offset (default 0)." })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_OUTPUT_LIMIT, description: `Maximum code points per page (default ${DEFAULT_OUTPUT_LIMIT}).` })),
+    }),
     async execute(_id, params) {
+      const offset = params.offset === undefined ? 0 : params.offset;
+      const limit = params.limit === undefined ? DEFAULT_OUTPUT_LIMIT : params.limit;
+      if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("offset must be a nonnegative safe integer.");
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_OUTPUT_LIMIT) throw new Error(`limit must be an integer from 1 to ${MAX_OUTPUT_LIMIT}.`);
+      if (params.view === "output") {
+        if (!params.id) throw new Error("output view requires an execution id.");
+        if (params.action === "unsubscribe") throw new Error("output view is read-only; use a separate call to unsubscribe.");
+        return session.output(params.id, params.stream ?? "stdout", offset, limit);
+      }
       if (params.action === "unsubscribe") {
         if (!params.id) throw new Error("unsubscribe requires an execution id.");
         return session.unsubscribe(params.id);

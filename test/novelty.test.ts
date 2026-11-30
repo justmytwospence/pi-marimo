@@ -32,6 +32,16 @@ test("unseenText returns only what grew past the mark", () => {
   expect(unseenText("tail", 100, 10)).toBe("tail");
 });
 
+test("unseenText never decodes a partial Unicode code point", () => {
+  const text = "a🧪中é9";
+  expect(unseenText(text, 100, 101)).toBe("🧪中é9");
+  for (const cursor of [102, 103, 104]) expect(unseenText(text, 100, cursor)).toBe("🧪中é9");
+  expect(unseenText(text, 100, 105)).toBe("中é9");
+  expect(unseenText(text, 100, 109)).toBe("é9");
+  expect(unseenText(text, 100, 111)).toBe("");
+  expect(shownMark(rec({ stdout: text, stdoutOmittedBytes: 100 })).stdoutBytes).toBe(111);
+});
+
 test("hasNews", () => {
   const shown = shownMark(rec({ stdout: "start\n" }));
   expect(hasNews(rec(), undefined)).toBe(true);

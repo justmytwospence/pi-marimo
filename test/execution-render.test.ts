@@ -105,6 +105,17 @@ describe("execution custom messages", () => {
     expect(hint).not.toHaveBeenCalled();
   });
 
+  it("uses validated retainedText only when expanded; legacy or invalid details keep the original body", () => {
+    const { render } = messages();
+    const preview = "model preview only";
+    const details = { version: 2, executions: [record()], retainedText: body };
+    expect(plain(render(details, preview))).toEqual(plain(render({ ...details, retainedText: undefined }, preview)));
+    expect(plain(render(details, preview, true)).slice(1)).toEqual(body.split("\n"));
+    for (const malformed of [{ ...details, version: 99 }, ...[null, {}, 7, [], ""].map(retainedText => ({ ...details, retainedText }))]) {
+      expect(plain(render(malformed, preview, true)).slice(1)).toEqual([preview]);
+    }
+  });
+
   it("soft-wraps long expanded output rather than preview-truncating it", () => {
     const text = "abcdefghij".repeat(300) + " RETAINED-END";
     const component = messages().render(undefined, text, true);
@@ -216,6 +227,13 @@ describe("native execution tool rendering", () => {
     expect(plain(toolResult(kind, { details: { records: [record(), record()] } }))).toHaveLength(4);
     const expanded = plain(toolResult(kind, { details: record(), expanded: true }));
     for (const line of body.split("\n")) expect(expanded).toContain(line);
+  });
+
+  it("expands full retained tool evidence without replaying the model preview", () => {
+    const details = { ...record(), version: 1, retainedText: body };
+    const content = [{ type: "text", text: "model preview only" }];
+    expect(plain(toolResult("execute", { details, content, expanded: true })).slice(1)).toEqual(body.split("\n"));
+    expect(plain(toolResult("execute", { details, content }))).toEqual(plain(toolResult("execute", { details: record(), content })));
   });
 
   it("hides Python and JSON in compact execute calls, revealing the entire inert source only on expansion", () => {

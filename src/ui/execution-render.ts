@@ -35,6 +35,12 @@ function originalText(content: unknown): string {
   }).join("\n");
 }
 
+function retainedBody(details: unknown, fallback: string): string {
+  const data = object(details);
+  if (!data || (data.version !== undefined && data.version !== 1 && data.version !== 2)) return fallback;
+  return string(data.retainedText) ?? fallback;
+}
+
 function descriptor(value: unknown, body: string): Descriptor | undefined {
   const data = object(value);
   if (!data || !string(data.state)) return undefined;
@@ -93,7 +99,7 @@ interface CardOptions {
 }
 
 /** Recompute all styles/hints on render: invalidate needs no cached state. */
-function card(body: string, records: Descriptor[], options: CardOptions, theme: Theme): Component {
+function card(body: string, records: Descriptor[], options: CardOptions, theme: Theme, retained = body): Component {
   return {
     invalidate() {},
     render(width) {
@@ -126,7 +132,7 @@ function card(body: string, records: Descriptor[], options: CardOptions, theme: 
       const fitted = lines.map(line => truncateToWidth(line, inner));
       if (options.expanded) {
         // Text is inert, soft-wrapped, and has no extra preview/retention limit.
-        fitted.push(...new Text(clean(body), 0, 0).render(inner).map(line => truncateToWidth(line, inner, "")));
+        fitted.push(...new Text(clean(retained), 0, 0).render(inner).map(line => truncateToWidth(line, inner, "")));
       } else {
         const more = records.length > 2 && !options.error ? `${records.length - 2} more · ` : "";
         fitted.push(truncateToWidth(`  ${theme.fg("dim", more)}${keyHint("app.tools.expand", "expand output and details")}`, inner));
@@ -142,7 +148,7 @@ export function registerExecutionMessageRenderers(pi: Pick<ExtensionAPI, "regist
     const body = originalText(message.content);
     const data = object(message.details);
     const unsubscribe = type === statusType && (data?.action === "unsubscribe" || (data?.subscribed === false && body.startsWith("Stopped watching ")));
-    return card(body, descriptors(message.details, body), { ...options, unsubscribe }, theme);
+    return card(body, descriptors(message.details, body), { ...options, unsubscribe }, theme, retainedBody(message.details, body));
   });
 }
 
@@ -174,7 +180,7 @@ export function executionToolRenderers(kind: "execute" | "watch" | "execution"):
         expanded: options.expanded, partial: options.isPartial,
         error: context.isError || object(result)?.isError === true,
         unsubscribe: kind === "execution" && object(context.args)?.action === "unsubscribe",
-      }, theme);
+      }, theme, retainedBody(result.details, body));
     },
   };
 }

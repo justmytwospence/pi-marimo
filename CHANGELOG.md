@@ -4,6 +4,11 @@
 
 - Pi observers use their own consumer identities so they do not replace the browser's connection. Observation refuses duplicate or unverifiable kernels rather than risking the editor or following the wrong kernel.
 - `/marimo diagnose [notebook]` reports read-only connection and observed cell diagnostics without running Python; it cannot determine whether the browser painted a chart.
+- Notebook context uses a full baseline and subsequent state changes by default; `contextMode: "full"` retains full updates. Normal Pi compaction remains the history-reduction boundary.
+- Execution receipts preview long stdout while retaining bounded evidence for expanded cards and `marimo_execution` output paging. Retention loss is distinct from preview omission.
+- `marimo_cells` inspects observed notebook state and applies bounded, source-guarded edits and creations with explicitly selected runs. Source effects and run outcomes are reported separately.
+- Normal compaction receives bounded notebook facts, and an offline context measurement command estimates direct text footprint without model calls.
+
 ## 0.10.0
 
 - The dock follows the agent between notebooks; `J` pins a notebook or resumes following, independently of cell following. Reading positions are retained when switching.

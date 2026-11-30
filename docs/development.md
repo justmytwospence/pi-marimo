@@ -17,6 +17,12 @@ npm ci && npm run check
 
 Table design references (interaction ideas, not copied implementations): [Textual DataTable](https://textual.textualize.io/widgets/data_table/) for pinned headers and focus, [Harlequin](https://harlequin.sh/docs/bindings) for column navigation and full values, [VisiData](https://www.visidata.org/docs/columns/) for sizing and feedback, and [Ratatui table](https://ratatui.rs/examples/apps/table/) for position indicators.
 
+## Measuring context offline
+
+Run `npm run measure:context -- --session <jsonl> [--session <jsonl> ...] [--since <ISO>] [--until <ISO>] [--json]` on explicitly supplied session files. The command reads those files only; it does not execute stored code, write a report, or call a model or network service. It replays supported historical state blocks and counts unsupported formats rather than guessing.
+
+The report separates emitted characters and repeated reads across later requests, approximate tokens (four characters per token), recorded usage and model breakdown, and API-price-equivalent direct footprint. Character-derived tokens and counterfactuals are estimates, not actual provider billing or weekly allowance savings. Fixed-task comparisons should count all helper calls and main-model steps; fetching all retained output has a cost too. Prefix tests with fake provider streams do not verify real provider wire serialization or backend cache hits.
+
 ## Recording the demo
 
 `npm run demo` records `docs/assets/demo.mp4`, `docs/assets/demo.gif` and the home page's four stills (`demo-*.png`, from the tape's beat screenshots) with [foley](https://github.com/GH-Jaider/foley), which renders the tape (`demo/demo.tape`) headlessly, Kitty graphics included. It needs `pi`, `uvx`, `ffmpeg`, `ffprobe`, `curl` and `node` on PATH, on macOS or Linux, and downloads a checksummed foley 0.1.0 into `~/.cache/pi-marimo/`.

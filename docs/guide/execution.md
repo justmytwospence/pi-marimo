@@ -7,12 +7,15 @@ pi-marimo supervises the official `marimo pair execute` CLI; marimo remains resp
 | tool | purpose |
 |---|---|
 | `marimo_execute` | run Python through the official CLI; return a result within the foreground window or a background execution handle |
+| `marimo_cells` | inspect observed notebook state or apply guarded source operations with explicitly selected runs |
 | `marimo_watch` | subscribe to the currently observed notebook execution wave, including its queued descendants; executes no Python |
 | `marimo_execution` | list execution records, inspect one result, or unsubscribe without interrupting Python |
 
 A typical workflow is: ask Pi to start a fit, receive a subscribed execution handle, chat about something else, then hear back when the execution finishes. If Pi is answering you at the time, the notice reaches it before its next step when the run failed or printed something new; a plain success waits until Pi finishes its answer, and is dropped if Pi has meanwhile read the result or run more code in that notebook. It never overwrites your draft or interrupts the response.
 
-Completion notices, execution status replies and native tool results show a compact summary by default: notebook, task label, outcome and known elapsed time. Use Pi's configured expand/collapse action to reveal the full captured message, including execution IDs, paths, output, errors and omission notices. The hint shows your actual keybinding. This presentation also applies to older completion messages after reload; it does not shorten the model-visible result or change output retention. For longer retained per-task output tails, use `marimo_execution` with the execution ID.
+Execution receipts include the ID, notebook, outcome and available diagnostics. Model-visible stdout is previewed at up to 4,000 Unicode code points (the first 1,000 and last 3,000 when longer); retained stderr and notebook errors are shown. A shortened preview gives the exact `marimo_execution` output call: inspect omitted retained results before drawing conclusions. Use Pi's configured expand/collapse action to see the retained body in the card; the hint shows your keybinding. Older messages still render after reload.
+
+Retention remains bounded at 16 KiB and 200 lines per stream. Output omitted from a preview can be paged with `marimo_execution`; older output already discarded by retention cannot be recovered this way, and its lost-byte count is reported separately. Output paging reads retained evidence without executing Python, even while the kernel is busy. See [Commands and tools](../reference/commands.md) for the parameters.
 
 `marimo_execute` waits up to 30 s for a result (`yield_ms`, range 0–120000) and subscribes by default; it stops waiting early when you press Esc or send a message. `yield_ms: 0` starts long work in the background at once. Short results return inline without a redundant wake-up. Long execution stays owned by pi-marimo after the tool returns or its wait is interrupted. `subscribe:false` disables continuation for that execution even in `all` mode. A busy kernel rejects additional native Python requests: use `marimo_watch` or the status tool instead of queueing an inspection behind a fit. Notebook selection must be unambiguous; the optional `url` distinguishes the same file on different servers.
 

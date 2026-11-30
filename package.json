@@ -40,7 +40,8 @@
     "prepublishOnly": "npm run check",
     "docs": "uvx --from 'mkdocs>=1.6,<2' --with 'mkdocs-material>=9.6,<10' mkdocs serve",
     "docs:build": "uvx --from 'mkdocs>=1.6,<2' --with 'mkdocs-material>=9.6,<10' mkdocs build --strict",
-    "demo": "bash demo/record.sh"
+    "demo": "bash demo/record.sh",
+    "measure:context": "node --experimental-strip-types scripts/measure-context.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",
