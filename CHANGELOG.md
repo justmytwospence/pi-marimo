@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Pi observers use their own consumer identities so they do not replace the browser's connection. Observation refuses duplicate or unverifiable kernels rather than risking the editor or following the wrong kernel.
+- `/marimo diagnose [notebook]` reports read-only connection and observed cell diagnostics without running Python; it cannot determine whether the browser painted a chart.
 ## 0.10.0
 
 - The dock follows the agent between notebooks; `J` pins a notebook or resumes following, independently of cell following. Reading positions are retained when switching.

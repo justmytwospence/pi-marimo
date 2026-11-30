@@ -3,15 +3,16 @@
 // pooling and subscription lifetimes; this class owns only a kiosk stream.
 
 import { randomUUID } from "node:crypto";
-import { type Cancellable, type Io, normalize } from "./io.ts";
+import type { Cancellable, Io } from "./io.ts";
 import { nodeIo } from "./node-io.ts";
-import { listSessions } from "./registry.ts";
+import { type ObserverConnection, resolveObserverConnection } from "./registry.ts";
 import { streamSession } from "./sse.ts";
 
 export type WaveState = "running" | "reconnecting" | "succeeded" | "failed" | "interrupted" | "unknown";
 
 export interface WaveSnapshot {
   connection: "connecting" | "connected" | "reconnecting" | "stopped";
+  reason?: string;
   wave?: {
     id: string;
     startedAt: number;
@@ -26,7 +27,7 @@ export interface WaveSnapshot {
 }
 
 interface ObserverOptions {
-  target: { url: string; path: string; sessionId: string };
+  target: { url: string; path: string; sessionId: string; pairSessionId?: string };
   io?: Io;
   token?: string;
   now?: () => number;
@@ -35,28 +36,6 @@ interface ObserverOptions {
   seedBusyCells?: string[];
   graceMs?: number;
   retryMs?: number;
-  /** The id to connect under (default: observerConsumerId); a string connects at once. */
-  consumerId?: () => string | Promise<string>;
-}
-
-/**
- * The id the read-only stream connects under. marimo files a kiosk consumer under the id it connects
- * with, replacing any consumer already registered under it, and drops that registration when the
- * stream closes (marimo 0.25 and main). Connecting under the target's own session id therefore
- * evicts the session's editor (Pi's headless session, or a browser tab) once observation ends, and
- * marimo answers its next widget change, run or interrupt with 403. So connect under our own id,
- * which marimo resolves by file, whenever the target is the only session holding the file. When
- * several hold it, the file lookup could pick another session: only then use the exact id.
- */
-export async function observerConsumerId(io: Io, target: { url: string; path: string; sessionId: string }, own: string, token?: string): Promise<string> {
-  try {
-    const file = normalize(await io.realpath(target.path));
-    const holders: string[] = [];
-    for (const s of await listSessions(io, target.url, token)) if (normalize(await io.realpath(s.path)) === file) holders.push(s.sessionId);
-    return holders.length === 1 && holders[0] === target.sessionId ? own : target.sessionId;
-  } catch {
-    return target.sessionId;
-  }
 }
 
 interface CellEvidence {
@@ -73,18 +52,22 @@ const record = (value: unknown): Record<string, unknown> =>
 const busy = (status: string): boolean => status === "queued" || status === "running";
 const timestamp = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) ? value : undefined;
 const UNOBSERVED = "Completion was not observed; inspect the notebook before continuing.";
+const DISCONNECTED = "Notebook execution observation disconnected.";
 
 export class ExecutionWaveObserver {
   private readonly io: Io;
   private readonly now: () => number;
   private readonly makeId: () => string;
   private readonly target: ObserverOptions["target"];
+  /** Learned only from a kernel-ready accepted by the stream. Never cleared on disconnect. */
+  private pinnedStableSessionId?: string;
   private readonly token?: string;
   private readonly graceMs: number;
   private readonly retryMs: number;
   /** This observer's own consumer id, stable across reconnects. */
-  private readonly ownId = `pi-marimo-observer-${randomUUID().slice(0, 8)}`;
+  private readonly ownId = `pi-marimo-observer-${randomUUID()}`;
   private connection: WaveSnapshot["connection"] = "stopped";
+  private reason?: string;
   private wave?: NonNullable<WaveSnapshot["wave"]>;
   private readonly cells = new Map<string, CellEvidence>();
   private readonly participants = new Set<string>();
@@ -97,6 +80,7 @@ export class ExecutionWaveObserver {
   private grace?: Cancellable<void>;
   private graceGeneration = 0;
   private quietSince?: number;
+  private attemptAt?: number;
   private lostAt?: number;
   // A reconnect must supply fresh busy evidence, not merely replay idle state.
   private busyProof = true;
@@ -121,10 +105,10 @@ export class ExecutionWaveObserver {
     if (this.active) return;
     this.active = true;
     if (this.started && this.pending()) {
-      this.lostAt = this.now();
+      this.lostAt ??= this.attemptAt ?? this.now();
       this.busyProof = false;
       this.wave!.state = "reconnecting";
-    }
+    } else if (!this.pending()) this.lostAt = undefined;
     this.started = true;
     this.connect();
   }
@@ -144,9 +128,9 @@ export class ExecutionWaveObserver {
   }
 
   snapshot(): WaveSnapshot {
-    if (!this.wave) return { connection: this.connection };
-    const wave = this.wave;
-    return { connection: this.connection, wave: { ...wave, busyCells: this.busyCells(), errors: [...wave.errors], blocked: [...wave.blocked] } };
+    const snapshot: WaveSnapshot = { connection: this.connection, ...(this.reason ? { reason: this.reason } : {}) };
+    if (this.wave) snapshot.wave = { ...this.wave, busyCells: this.busyCells(), errors: [...this.wave.errors], blocked: [...this.wave.blocked] };
+    return snapshot;
   }
 
   private pending(): boolean {
@@ -171,45 +155,53 @@ export class ExecutionWaveObserver {
   private connect(): void {
     if (!this.active) return;
     const generation = ++this.generation;
+    this.attemptAt = this.now();
     this.connection = this.lostAt === undefined ? "connecting" : "reconnecting";
     this.changed();
     // A listener may synchronously release the last host reference.
     if (!this.active || generation !== this.generation) return;
-    const id = this.options.consumerId ? this.options.consumerId() : observerConsumerId(this.io, this.target, this.ownId, this.token);
-    if (typeof id === "string") this.open(generation, id);
-    else void id.then(resolved => this.open(generation, resolved), () => this.open(generation, this.target.sessionId));
+    const target = this.pinnedStableSessionId === undefined ? this.target : { ...this.target, pairSessionId: this.pinnedStableSessionId };
+    void resolveObserverConnection(this.io, target, this.ownId, this.token).then(
+      resolved => this.open(generation, resolved),
+      (error: Error) => this.disconnected(generation, error.message),
+    );
     this.armGrace();
   }
 
-  private open(generation: number, sessionId: string): void {
+  private open(generation: number, connection: ObserverConnection): void {
     if (!this.active || generation !== this.generation) return;
     try {
       const stream = streamSession({
-        io: this.io, url: this.target.url, sessionId, file: this.target.path, token: this.token,
+        io: this.io, url: this.target.url, sessionId: connection.consumerId, file: this.target.path, token: this.token,
+        expectedStableSessionId: connection.expectedStableSessionId,
         onMessage: (op, data) => {
           if (this.active && generation === this.generation) this.message(op, record(data));
         },
       });
-      if (!this.active || generation !== this.generation) { stream.cancel(); return; }
-      this.stream = stream;
-      void stream.done.then(() => this.disconnected(generation), () => this.disconnected(generation));
+      void stream.done.then(
+        result => this.disconnected(generation, result.kind === "identity-mismatch" || result.kind === "handshake-timeout" ? result.reason : DISCONNECTED),
+        () => this.disconnected(generation),
+      );
+      if (!this.active || generation !== this.generation) stream.cancel();
+      else this.stream = stream;
     } catch {
       this.disconnected(generation);
     }
   }
 
-  private disconnected(generation: number): void {
+  private disconnected(generation: number, reason = DISCONNECTED): void {
     if (!this.active || generation !== this.generation) return;
-    ++this.generation; // Invalidates even callbacks made after stream.done resolved.
+    const next = ++this.generation; // Invalidates even callbacks made after stream.done resolved.
     this.stream = undefined;
     this.connection = "reconnecting";
-    this.lostAt ??= this.now();
+    this.reason = reason;
+    this.lostAt ??= this.attemptAt ?? this.now();
+    this.attemptAt = undefined;
     this.busyProof = false;
     if (this.pending()) this.wave!.state = "reconnecting";
     this.armGrace();
     this.changed();
-    if (!this.active) return;
-    const next = this.generation;
+    if (!this.active || next !== this.generation) return;
     const retry = this.io.sleep(this.retryMs);
     this.retry = retry;
     void retry.done.then(() => {
@@ -221,11 +213,19 @@ export class ExecutionWaveObserver {
 
   private message(op: string, data: Record<string, unknown>): void {
     if (op === "kernel-ready") {
+      const stable = data.stable_session_id;
+      if (typeof stable === "string" && stable.trim()) this.pinnedStableSessionId ??= stable;
       // No replay barrier and no run completion can be inferred from readiness.
+      this.attemptAt = undefined;
       this.connection = "connected";
+      this.reason = undefined;
+      if (!this.pending()) this.lostAt = undefined;
+      this.armGrace();
       this.changed();
       return;
     }
+    // A legacy retry may deliver messages before readiness. They cannot reestablish continuity.
+    if (this.lostAt !== undefined && this.attemptAt !== undefined) return;
     if (op === "completed-run") {
       const id = typeof data.run_id === "string" ? data.run_id : undefined;
       if (id && this.completedIds.has(id)) return;
@@ -316,7 +316,9 @@ export class ExecutionWaveObserver {
     this.cancelGrace();
     if (!this.active) return;
     const deadlines: number[] = [];
-    if (this.lostAt !== undefined) deadlines.push(this.lostAt + this.graceMs);
+    // Include the first incomplete attempt for a pending wave, not just the later retries.
+    const lostAt = this.lostAt ?? (this.pending() ? this.attemptAt : undefined);
+    if (lostAt !== undefined) deadlines.push(lostAt + this.graceMs);
     if (this.pending() && this.quietSince !== undefined && !this.busyCells().length) deadlines.push(this.quietSince + this.graceMs);
     if (!deadlines.length) return;
     const generation = this.graceGeneration;
@@ -325,7 +327,7 @@ export class ExecutionWaveObserver {
     void timer.done.then(() => {
       if (!this.active || generation !== this.graceGeneration) return;
       this.grace = undefined;
-      if (this.lostAt !== undefined && this.now() >= this.lostAt + this.graceMs) {
+      if (lostAt !== undefined && this.now() >= lostAt + this.graceMs) {
         this.finish("unknown");
         // The same exact target was unavailable for the entire retry budget.
         this.stop();

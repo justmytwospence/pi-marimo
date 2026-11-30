@@ -9,9 +9,9 @@
 
 import { type Cancellable, type Io, normalize, within } from "./io.ts";
 import { NotebookState } from "./notebook.ts";
-import { findNotebooks, type NotebookSession, scanServers, type WaitingNotebook, waitingNotebook } from "./registry.ts";
+import { findNotebooks, type NotebookSession, OBSERVER_LOOKUP_UNAVAILABLE, resolveObserverConnection, scanServers, type WaitingNotebook, waitingNotebook } from "./registry.ts";
 import type { Attachment } from "./render.ts";
-import { streamSession } from "./sse.ts";
+import { type StreamResult, streamSession } from "./sse.ts";
 import { type PairTarget, sameServer } from "./touch.ts";
 
 export type Mode =
@@ -32,10 +32,11 @@ export interface WatcherOptions {
   onChange: () => void;
 }
 
-type Target = NotebookSession & { real: string; shared: boolean };
+type Target = NotebookSession & { real: string };
 
 /** How long a server that named no single notebook is left alone before it is asked again. */
 const WAITING_RETRY_MS = 60_000;
+const OBSERVATION_DISCONNECTED = "Notebook observation disconnected.";
 
 const consumerId = (): string => `pi-marimo-${Math.random().toString(36).slice(2, 10)}`;
 
@@ -46,6 +47,8 @@ export interface Followed {
   canonicalPath?: string;
   notebook: NotebookState;
   connection: Connection;
+  /** Why read-only observation could not connect; not an execution result. */
+  observationError?: string;
   current: boolean;
   /** When this session's agent last worked in it (0: never). */
   touchedAt: number;
@@ -74,11 +77,13 @@ export function parseMode(raw: unknown): Mode | undefined {
 class Follower {
   readonly notebook: NotebookState;
   connection: Connection = "connecting";
-  /** Whether browser edits reach us (false when connected by the browser's own session id). */
+  /** Whether a verified, independently named observation stream is connected. */
   seesBrowserEdits = false;
+  observationError?: string;
   /** When this session's agent last worked in the notebook (0: never). */
   touchedAt = 0;
   private stopped = false;
+  private identityUnavailable = false;
   private current?: Cancellable<unknown>;
   private sleep?: Cancellable<void>;
   private readonly id = consumerId();
@@ -99,10 +104,20 @@ class Follower {
 
   /** Point at a new session for the same file (a page reload) and reconnect. */
   retarget(target: Target): void {
-    if (target.sessionId === this.target.sessionId && target.shared === this.target.shared) return;
-    this.target = target;
+    const sameRouting = target.sessionId === this.target.sessionId;
+    const sameIdentity = sameRouting && target.pairSessionId === this.target.pairSessionId;
+    const downgraded = sameRouting && !!this.target.pairSessionId?.trim() && !target.pairSessionId?.trim();
+    if (this.identityUnavailable === downgraded && (downgraded || sameIdentity)) return;
+    this.identityUnavailable = downgraded;
+    // Keep the known ID, but replace the object to invalidate in-flight lookup and replay.
+    this.target = downgraded ? { ...this.target } : target;
+    this.seesBrowserEdits = false;
+    if (downgraded) this.observationError = OBSERVER_LOOKUP_UNAVAILABLE;
+    this.notebook.reset();
     this.current?.cancel();
     this.sleep?.cancel();
+    this.connection = downgraded ? "disconnected" : "connecting";
+    this.changed();
   }
 
   stop(): void {
@@ -118,39 +133,54 @@ class Follower {
     this.changed();
   }
 
+  private async observe(target: Target): Promise<StreamResult | undefined> {
+    const { io, token } = this.options;
+    const resolved = await resolveObserverConnection(io, target, this.id, token).catch((error: Error) => error);
+    const current = () => !this.stopped && target === this.target;
+    if (!current()) return undefined;
+    if (resolved instanceof Error) return { kind: "http-error", reason: resolved.message };
+
+    const stream = streamSession({
+      io, url: target.url, sessionId: resolved.consumerId, file: target.path, token,
+      expectedStableSessionId: resolved.expectedStableSessionId,
+      onMessage: (op, data) => {
+        if (!current()) return;
+        const changed = this.notebook.apply(op, data);
+        if (op === "kernel-ready") {
+          this.seesBrowserEdits = true;
+          this.observationError = undefined;
+          this.set("connected");
+        }
+        if (changed) this.changed();
+      },
+    });
+    this.current = stream;
+    if (!current()) stream.cancel(); // The host may have delivered messages synchronously.
+    try { return await stream.done; }
+    finally { this.current = undefined; }
+  }
+
   private async run(): Promise<void> {
     const pollMs = this.options.pollMs ?? 5000;
     while (!this.stopped) {
       const target = this.target;
-      this.seesBrowserEdits = !target.shared;
-      this.notebook.reset();
-      this.set("connecting");
-      const stream = streamSession({
-        io: this.options.io,
-        url: target.url,
-        // marimo names a consumer after the session id it connected with and
-        // does not echo a browser's own edits back to that id. Connecting
-        // under our own id (marimo then finds the session by file) receives
-        // them. That lookup takes the oldest session for the file, so when
-        // several hold it, connect by the exact id and miss browser edits.
-        sessionId: target.shared ? target.sessionId : this.id,
-        file: target.path,
-        token: this.options.token,
-        onMessage: (op, data) => {
-          if (this.stopped || target !== this.target) return;
-          const changed = this.notebook.apply(op, data);
-          if (op === "kernel-ready") this.set("connected");
-          if (changed) this.changed();
-        },
-      });
-      this.current = stream;
-      const result = await stream.done.catch(() => ({ kind: "http-error" as const }));
-      if (this.stopped) break;
-      this.set("disconnected");
-      if (target !== this.target) continue;
-      // A dropped stream reconnects quickly; a refused one waits for the next poll.
-      this.sleep = this.options.io.sleep(result.kind === "ended" ? 1000 : pollMs);
+      let result: StreamResult | undefined;
+      if (!this.identityUnavailable) {
+        this.set("connecting");
+        if (this.stopped || target !== this.target) continue;
+        result = await this.observe(target).catch(() => undefined);
+        if (this.stopped || target !== this.target) continue;
+        this.seesBrowserEdits = false;
+        this.notebook.reset();
+        // Server close reasons are not suitable for diagnostics; only surface our own.
+        this.observationError = (result?.kind !== "closed" ? result?.reason : undefined) ?? OBSERVATION_DISCONNECTED;
+        this.set("disconnected");
+        if (this.stopped || target !== this.target) continue;
+      }
+      // Dropped streams reconnect quickly; refused ones wait for the next poll.
+      this.sleep = this.options.io.sleep(result?.kind === "ended" ? 1000 : pollMs);
       await this.sleep.done;
+      this.sleep = undefined;
     }
   }
 }
@@ -196,7 +226,7 @@ export class MarimoWatcher {
 
   /** Every followed notebook, the current one first, then by most recent use. */
   followed(): Followed[] {
-    return this.ranked().map((f, i) => ({ attachment: f.attachment, canonicalPath: f.target.real, notebook: f.notebook, connection: f.connection, current: i === 0, touchedAt: f.touchedAt, engaged: this.mode.kind === "pinned" || this.engagedPaths.has(f.target.real) || this.includedPaths.has(f.target.real) }));
+    return this.ranked().map((f, i) => ({ attachment: f.attachment, canonicalPath: f.target.real, notebook: f.notebook, connection: f.connection, ...(f.observationError ? { observationError: f.observationError } : {}), current: i === 0, touchedAt: f.touchedAt, engaged: this.mode.kind === "pinned" || this.engagedPaths.has(f.target.real) || this.includedPaths.has(f.target.real) }));
   }
 
   /**
@@ -372,8 +402,8 @@ export class MarimoWatcher {
     this.wake?.();
   }
 
-  async list(): Promise<NotebookSession[]> {
-    return findNotebooks(this.options.io, { token: this.options.token, extraUrls: this.options.extraUrls });
+  async list(options: { strict?: boolean } = {}): Promise<NotebookSession[]> {
+    return findNotebooks(this.options.io, { token: this.options.token, extraUrls: this.options.extraUrls, ...options });
   }
 
   private async real(path: string): Promise<string> {
@@ -447,16 +477,19 @@ export class MarimoWatcher {
     const out = new Map<string, Target>();
     if (mode.kind === "off") return { targets: out, waiting: [] };
     const servers = await scanServers(this.options.io, { token: this.options.token, extraUrls: this.options.extraUrls });
-    const sessions = servers.flatMap((s) => s.sessions);
-    const waiting = await this.scanWaiting(servers.filter((s) => s.sessions.length === 0).map((s) => s.url));
+    // Keep previously selected targets while their registry is unavailable. A follower
+    // still verifies its target before every connection; only an empty listing means idle.
+    const sessions = servers.flatMap(s => s.unavailable
+      ? [...this.followers.values()].filter(f => f.target.url === s.url).map(f => f.target)
+      : s.sessions);
+    const waiting = await this.scanWaiting(servers.filter(s => !s.unavailable && s.sessions.length === 0).map(s => s.url));
     const real = new Map<NotebookSession, string>();
     for (const s of sessions) real.set(s, await this.real(s.path));
     // Several sessions can hold one file (a closed tab's session lingers);
     // marimo lists them oldest first, so the newest wins.
     const add = (s: NotebookSession): void => {
       const path = real.get(s)!;
-      const shared = sessions.filter((o) => o.url === s.url && real.get(o) === path).length > 1;
-      out.set(`${s.url} ${path}`, { ...s, real: path, shared });
+      out.set(`${s.url} ${path}`, { ...s, real: path });
     };
     if (mode.kind === "pinned") {
       for (const pinned of mode.paths) {

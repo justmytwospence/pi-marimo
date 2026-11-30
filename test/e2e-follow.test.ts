@@ -32,7 +32,7 @@ if __name__ == "__main__":
     app.run()
 `;
 
-function nativeTools(fixture: LiveFixture, command: string[], followed: Followed[], engage: (f: Followed) => void) {
+function nativeTools(fixture: LiveFixture, command: string[], followed: Followed[], liveFollowed: () => Followed[], engage: (f: Followed) => void) {
   // The CLI and its capability probe use the fixture's private home, just like its server.
   const env: NodeJS.ProcessEnv = {
     ...process.env, HOME: fixture.dir, XDG_STATE_HOME: join(fixture.dir, "state"),
@@ -56,7 +56,7 @@ function nativeTools(fixture: LiveFixture, command: string[], followed: Followed
     sessionManager: { getSessionId: () => "follow-test", getLeafId: leaf, getBranch: () => entries },
   };
   const manager = new ExecutionSession(pi, {
-    host: () => host, command: () => ({ command, cwd: fixture.dir }), acquireTarget: async f => f.attachment, engage,
+    host: () => host, command: () => ({ command, cwd: fixture.dir }), acquireTarget: async f => f.attachment, followed: liveFollowed, engage,
   });
   let execute: ToolDefinition["execute"] | undefined;
   registerExecutionTools({ registerTool: tool => {
@@ -92,7 +92,7 @@ test.skipIf(!marimoEnabled())("the notebook view follows native dispatches, not 
   await fixture.start(fixture.dir);
   const aSession = await fixture.attach(aFile);
   const bSession = await fixture.attach(bFile);
-  fixture.watch();
+  const watcher = fixture.watch();
   const [a, b] = await Promise.all([fixture.follow(aFile, aSession), fixture.follow(bFile, bSession)]);
   const aKey = notebookKey(a);
   const bKey = notebookKey(b);
@@ -102,7 +102,7 @@ test.skipIf(!marimoEnabled())("the notebook view follows native dispatches, not 
 
   let target: AgentNotebookTarget | undefined;
   const listeners = new Set<() => void>();
-  const tools = nativeTools(fixture, command, [a, b], f => {
+  const tools = nativeTools(fixture, command, [a, b], () => watcher.followed(), f => {
     target = { key: notebookKey(f), seq: (target?.seq ?? 0) + 1 };
     for (const listener of listeners) listener();
   });

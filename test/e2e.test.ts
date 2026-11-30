@@ -1,7 +1,8 @@
 // Opt-in against a real marimo server: PI_MARIMO_LIVE_TEST=1 and `marimo` on PATH.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test, vi } from "vitest";
+import { expect, onTestFinished, test, vi } from "vitest";
+import { ExecutionWaveObserver } from "../src/core/execution-observer.js";
 import { kernelHeaders, runScratch, type ScratchEvent } from "../src/core/kernel.js";
 import { liveMarimoFixture, marimoEnabled } from "./live-marimo.js";
 
@@ -168,6 +169,37 @@ ctx.globals["time"]._pi_marimo_probe = ["pi"]
     op: "cell-op",
     data: expect.objectContaining({ cell_id: title!.id, output: expect.objectContaining({ channel: "output", data: expect.stringContaining("Loading") }) }),
   })), { timeout: 10_000 });
+  const observer = new ExecutionWaveObserver({
+    target: { url, path: file, sessionId, pairSessionId: sessions[0]!.pairSessionId }, io: fixture.io,
+  });
+  onTestFinished(() => observer.stop());
+  observer.start();
+  await until(() => observer.snapshot().connection === "connected");
+  const editAndRun = async (code: string, output: string) => {
+    const since = browser.messages.length;
+    await fixture.runPair(sessionId, `import marimo._code_mode as cm
+async with cm.get_context() as ctx:
+    _previous = ctx.cells[${JSON.stringify(title!.id)}].code
+    ctx.edit_cell(${JSON.stringify(title!.id)}, code=${JSON.stringify(code)})
+`);
+    await vi.waitFor(() => expect(browser.messages.slice(since)).toContainEqual(expect.objectContaining({
+      op: "notebook-document-transaction", data: expect.objectContaining({ transaction: expect.objectContaining({
+        source: "code-mode", changes: expect.arrayContaining([{ type: "set-code", cellId: title!.id, code }]),
+      }) }),
+    })), { timeout: 10_000 });
+    await fixture.runPair(sessionId, `import marimo._code_mode as cm
+async with cm.get_context() as ctx:
+    ctx.run_cell(${JSON.stringify(title!.id)})
+`);
+    await vi.waitFor(() => expect(browser.messages.slice(since)).toContainEqual(expect.objectContaining({
+      op: "cell-op", data: expect.objectContaining({ cell_id: title!.id,
+        output: expect.objectContaining({ channel: "output", data: expect.stringContaining(output) }) }),
+    })), { timeout: 10_000 });
+  };
+  await editAndRun('mo.md("Live one")', "Live one");
+  observer.stop();
+  await editAndRun('mo.md("Live two")', "Live two");
+  expect(browser.messages.filter(({ op }) => op === "kernel-ready" || op === "reconnected").map(({ op }) => op)).toEqual(["kernel-ready"]);
   const browserTarget = { url, sessionId: browserId };
   const events: ScratchEvent[] = [];
   const shared = await runScratch(browserTarget, 'assert time._pi_marimo_probe == ["pi"]\ntime._pi_marimo_probe.append("browser")', undefined,

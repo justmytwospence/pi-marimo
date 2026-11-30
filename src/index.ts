@@ -27,6 +27,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { BgBridge } from "./bg.ts";
 import { busy as kernelBusy, KernelHold } from "./core/hold.ts";
 import { ambiguityNote, lensLines, lensStatusText, relativePath, shortWhere, snapshot, STATE_TAG, statusParts, statusText } from "./core/render.ts";
+import { captureConnectionDiagnostics, connectionDiagnostics } from "./core/connection-diagnostics.ts";
 import { basename } from "./core/io.ts";
 import { nodeIo } from "./core/node-io.ts";
 import { HeadlessSessions, ownHeadlessSessions } from "./core/headless.ts";
@@ -140,6 +141,7 @@ const SUBCOMMANDS: Array<[string, string]> = [
   ["auto", "follow every notebook open under this directory"],
   ["off", "follow nothing"],
   ["show", "print the state block the model sees"],
+  ["diagnose", "show read-only notebook connection diagnostics"],
   ["watch", "subscribe to the notebook's currently observed execution wave"],
   ["unwatch", "unsubscribe from an execution without interrupting Python"],
   ["executions", "list this session and branch's execution records"],
@@ -378,6 +380,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
     f?.notebook.apply(op, data);
   };
   const executions = new ExecutionSession(pi, {
+    followed: () => watcher?.followed() ?? [],
     command: (f, settings, cwd) => executionCommand({ execution: settings.execution, server: config.server }, cwd, ownServers().find(f.attachment.url)),
     // The official CLI uses the already selected session; do not create/retry a mutation on another kernel.
     acquireTarget: async (f) => ({ url: f.attachment.url, sessionId: f.attachment.sessionId, ...(f.attachment.pairSessionId ? { pairSessionId: f.attachment.pairSessionId } : {}) }),
@@ -1303,6 +1306,26 @@ export default function piMarimo(pi: ExtensionAPI): void {
       if (word === "lens") {
         const parts = stateEntries().map((e) => ({ path: e.attachment.path, lines: lensLines(e.notebook) })).filter((p) => p.lines.length);
         ctx.ui.notify(parts.length ? parts.map((p) => [p.path, ...p.lines].join("\n")).join("\n\n") : "marimo: no Lens selections in the followed notebooks", "info");
+        return;
+      }
+      if (word === "diagnose") {
+        let followed = watcher.followed();
+        if (rest) {
+          const full = rest.startsWith("/");
+          const matches = followed.filter(f => full
+            ? f.canonicalPath === rest || f.attachment.path === rest
+            : !rest.includes("/") && basename(f.canonicalPath ?? f.attachment.path) === rest);
+          if (matches.length !== 1) {
+            ctx.ui.notify(matches.length ? `marimo: ambiguous followed notebook ${rest}` : `marimo: no followed notebook matches ${rest}`, "info");
+            return;
+          }
+          followed = matches;
+        }
+        const observed = captureConnectionDiagnostics(followed);
+        const sessions = await watcher.list({ strict: true }).then(rows => Promise.all(rows.map(async row => ({
+          ...row, path: await realpath(row.path).catch(() => row.path),
+        })))).catch(() => undefined);
+        pi.sendMessage({ customType: "pi-marimo-diagnostics", content: connectionDiagnostics(observed, sessions), display: true }, { triggerTurn: false });
         return;
       }
       if (word === "show") {

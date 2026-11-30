@@ -28,7 +28,8 @@ if (args[0] === "pair") {
   child.once("exit", () => process.exit(0));
 } else {
   const port = Number(args[args.indexOf("--port") + 1]);
-  const gated = mode === "gated";
+  const host = mode === "gated-host";
+  const gated = mode === "gated" || host;
   const file = args[args.indexOf("edit") + 1];
   const sessions = new Map();
   const registry = join(process.env.XDG_STATE_HOME, "marimo", "servers");
@@ -53,7 +54,17 @@ if (args[0] === "pair") {
       const ready = setInterval(() => {
         if (gated && !existsSync("kernel-ready")) return;
         clearInterval(ready);
-        res.write(`data: ${JSON.stringify({ op: "kernel-ready", data: { cell_ids: ["cell"], codes: ["x = 1"], names: ["_"], configs: [{}] } })}\n\n`);
+        const selected = sessions.get(id) ?? [...sessions.values()].find(session => session.path === url.searchParams.get("file"));
+        const stable_session_id = selected?.session_id;
+        const send = (data, event) => res.write(`${event ? `event: ${event}\n` : ""}data: ${JSON.stringify(data)}\n\n`);
+        if (host) {
+          send({ cell: { id: "cell", code: "x = 1", name: "_", config: {} } }, "cell");
+          send({ document: { order: ["cell"] } }, "document");
+          send({}, "ready");
+          send({ marimo: { op: "kernel-ready", stable_session_id } }, "marimo");
+        } else {
+          send({ op: "kernel-ready", data: { cell_ids: ["cell"], codes: ["x = 1"], names: ["_"], configs: [{}], stable_session_id } });
+        }
         writeFileSync("kernel-sent", "");
       }, 20);
       res.once("close", () => clearInterval(ready));

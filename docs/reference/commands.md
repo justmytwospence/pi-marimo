@@ -15,6 +15,7 @@ The `/marimo` command and the tools the agent can call.
 | `/marimo open` | open a notebook that waits in no browser, in the browser |
 | `/marimo auto`, `/marimo off` | follow every notebook under the working directory (default); follow none |
 | `/marimo show` | print what the agent sees |
+| `/marimo diagnose [notebook]` | report read-only connection and observed cell diagnostics for followed notebooks |
 | `/marimo watch [file]` | subscribe to the notebook's currently observed execution wave |
 | `/marimo executions` | list this session/branch's execution records |
 | `/marimo unwatch <id>` | unsubscribe without interrupting Python |
@@ -23,6 +24,8 @@ The `/marimo` command and the tools the agent can call.
 | `/marimo chart <cell>`, `/marimo inspect` | a cell's chart in the chat; drive the newest one |
 
 A server Pi starts keeps running across `/reload` and stops when Pi exits, with `/marimo stop`, or with `S` twice in its view.
+
+`/marimo diagnose` reports all followed notebooks; provide an exact full path or unique basename to select one. It reports registry and observer state, including connection errors and attention statuses, without running Python or inspecting the browser. Observed delivery does not prove a chart painted, and in lazy mode saved-but-unrun edits retain old output. Do not rerun expensive cells merely to diagnose synchronization.
 
 ## Tools the agent can call
 

@@ -5,7 +5,9 @@ import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { afterEach, expect, test, vi } from "vitest";
 import { ExecutionHost, type ExecutionObserverOptions, type ExecutionRecord, type WaveObserver } from "../src/core/execution.js";
-import type { WaveSnapshot } from "../src/core/execution-observer.js";
+import { ExecutionWaveObserver, type WaveSnapshot } from "../src/core/execution-observer.js";
+import type { Io, StreamEnd } from "../src/core/io.js";
+import { nodeIo } from "../src/core/node-io.js";
 import { NotebookState } from "../src/core/notebook.js";
 import type { Followed } from "../src/core/watcher.js";
 import { COMPLETION_MESSAGE, EXECUTION_ENTRY, ExecutionSession, normalizeExecutionConfig, registerExecutionTools, type ExecutionContext } from "../src/executions.js";
@@ -54,7 +56,12 @@ function notebook(path = "/w/fit.py", url = "http://localhost:2799", sessionId =
   return { attachment: { path, url, sessionId }, canonicalPath: path, connection: "connected", notebook: state, current: true, touchedAt: 1, engaged: true };
 }
 
-function setup(mode: "subscribed" | "all" | "off" = "subscribed", options: { inline?: boolean; context?: boolean; holdHelp?: boolean } = {}) {
+function setup(mode: "subscribed" | "all" | "off" = "subscribed", options: {
+  inline?: boolean;
+  context?: boolean;
+  holdHelp?: boolean;
+  observerFactory?: (settings: ExecutionObserverOptions) => WaveObserver;
+} = {}) {
   let nextEntry = 0;
   let nextId = 0;
   let sessionId = "conversation";
@@ -102,10 +109,11 @@ function setup(mode: "subscribed" | "all" | "off" = "subscribed", options: { inl
       return child as unknown as ChildProcess;
     },
     observerFactory: settings => {
-      const observer = new Observer(settings);
-      observers.push(observer);
       // Automatic observer ownership must already have a persisted policy anchor.
       if (mode === "all") expect(entries.some(e => e.data?.kind === "policy")).toBe(true);
+      if (options.observerFactory) return options.observerFactory(settings);
+      const observer = new Observer(settings);
+      observers.push(observer);
       return observer;
     },
   });
@@ -114,10 +122,10 @@ function setup(mode: "subscribed" | "all" | "off" = "subscribed", options: { inl
   const engage = vi.fn((f: Followed) => { f.engaged = true; });
   const hostFactory = vi.fn(() => host);
   let busy = false;
-  const deps = { host: hostFactory, command, acquireTarget, engage, id: () => `native-${++nextId}`, agentBusy: () => busy };
+  const followed = [notebook()];
+  const deps = { followed: () => followed, host: hostFactory, command, acquireTarget, engage, id: () => `native-${++nextId}`, agentBusy: () => busy };
   let manager = new ExecutionSession(pi as any, deps);
   const config = { completion: { mode }, context: options.context ?? true };
-  const followed = [notebook()];
   const start = () => { manager.start(ctx, config); manager.update(followed); };
   const tool = (name: string, params: any = {}, signal?: AbortSignal) => tools.get(name).execute("tool-call", params, signal, undefined, ctx);
   cleanup.push(() => { manager.shutdown(); host.dispose(); });
@@ -395,6 +403,98 @@ test("all mode owns observers under a prior policy registration and only observe
   expect(x.messages[0].details.executions[0]).toMatchObject({ errors: ["fit: ValueError"], blocked: ["child"] });
 });
 
+test("all mode restarts observation after grace expiry on an unchanged target without replaying completion", async () => {
+  vi.useFakeTimers();
+  try {
+    const f = notebook();
+    const stable = "sess-policy";
+    let available = true;
+    const streams: Array<{ send(op: string, data?: object): void; end(): void }> = [];
+    const io: Io = {
+      registryEntries: async () => [],
+      getJson: async () => available ? { [f.attachment.sessionId]: { path: f.attachment.path, session_id: stable } } : undefined,
+      realpath: async path => path,
+      sleep: nodeIo().sleep,
+      stream: (_url, _headers, emit) => {
+        const result = Promise.withResolvers<StreamEnd>();
+        const end = () => result.resolve({ ok: true });
+        streams.push({ send: (op, data = {}) => emit(`data: ${JSON.stringify({ op, data })}\n\n`), end });
+        return { done: result.promise, cancel: end };
+      },
+    };
+    const x = setup("all", { observerFactory: settings => new ExecutionWaveObserver({ ...settings, io, token: "", graceMs: 25, retryMs: 5 }) });
+    x.followed[0] = f;
+    x.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(streams).toHaveLength(1);
+    streams[0]!.send("kernel-ready", { stable_session_id: stable });
+    const running = { cell_id: "fit", status: "running", timestamp: 1 };
+    streams[0]!.send("cell-op", running);
+    const [first] = x.manager.compactionRecords();
+    expect(first).toMatchObject({ state: "running", notification: "automatic" });
+    available = false;
+    streams[0]!.end();
+    await vi.advanceTimersByTimeAsync(40);
+    expect(x.manager.compactionRecords()).toEqual([expect.objectContaining({ id: first!.id, state: "unknown", delivery: "delivered" })]);
+    expect(x.messages.map(message => message.details.ids)).toEqual([[`pi-marimo-execution:${first!.id}`]]);
+    expect(streams).toHaveLength(1);
+
+    available = true;
+    x.manager.update(x.followed); // Same policy, target and readiness; no off/on or retarget.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(streams).toHaveLength(2);
+    const recovered = streams[1]!;
+    recovered.send("kernel-ready", { stable_session_id: stable });
+    recovered.send("cell-op", running); // Replay of the last busy event cannot revive its record.
+    recovered.send("completed-run", { run_id: "historical" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(x.manager.compactionRecords()).toEqual([expect.objectContaining({ id: first!.id, state: "unknown", delivery: "delivered" })]);
+    expect(x.messages).toHaveLength(1);
+
+    recovered.send("cell-op", { ...running, timestamp: 2 });
+    expect(x.manager.compactionRecords()).toHaveLength(2);
+    const second = x.manager.compactionRecords().find(record => record.id !== first!.id)!;
+    expect(second).toMatchObject({ owner: first!.owner, state: "running", notification: "automatic" });
+    recovered.send("cell-op", { ...running, status: "idle", timestamp: 3 });
+    recovered.send("completed-run", { run_id: "new" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(x.manager.compactionRecords()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: first!.id, state: "unknown", delivery: "delivered" }),
+      expect.objectContaining({ id: second.id, state: "succeeded", delivery: "delivered" }),
+    ]));
+    expect(x.messages.map(message => message.details.ids)).toEqual([[`pi-marimo-execution:${first!.id}`], [`pi-marimo-execution:${second.id}`]]);
+    expect(x.spawns).toEqual([]);
+    expect(x.acquireTarget).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
+});
+
+test.each([
+  ["watch", "sess-a"], ["watch", undefined], ["execute", "sess-a"], ["execute", undefined],
+] as const)("watch does not reuse an active %s handle for stable identity %s on a known replacement", async (kind, pairSessionId) => {
+  const x = setup();
+  const f = x.followed[0]!;
+  f.attachment.pairSessionId = pairSessionId;
+  Object.assign(f.attachment, { token: "fixture-secret" });
+  x.start();
+  if (kind === "watch") f.notebook.cells.set("fit", { id: "fit", status: "running" } as any);
+  const original = record(await (kind === "watch" ? x.manager.watch() : x.manager.execute({ code: "fit()", yield_ms: 0 })));
+  expect(original.target.pairSessionId).toBe(pairSessionId);
+  expect(record(await x.manager.watch()).id).toBe(original.id);
+  x.manager.unsubscribe(original.id);
+
+  x.followed[0] = { ...f, attachment: { ...f.attachment, pairSessionId: "sess-b" } };
+  x.manager.update(x.followed);
+  f.notebook.cells.set("fit", { id: "fit", status: "running" } as any);
+  const replacement = record(await x.manager.watch());
+  expect(replacement).toMatchObject({ kind: "watch", target: { sessionId: f.attachment.sessionId, pairSessionId: "sess-b" }, notification: "explicit" });
+  expect(replacement.id).not.toBe(original.id);
+  expect(replacement.owner.anchorId).not.toBe(original.owner.anchorId);
+  expect(record(x.manager.status(original.id)).notification).toBe("none");
+  expect(record(await x.manager.watch()).id).toBe(replacement.id);
+  expect(JSON.stringify(x.entries)).not.toContain("fixture-secret");
+  expect(x.children).toHaveLength(kind === "execute" ? 1 : 0);
+});
+
 test("watch uses busy evidence without writable acquisition and deduplicates a current wave", async () => {
   const x = setup(); x.start();
   x.followed[0]!.notebook.cells.set("fit", { id: "fit", status: "running" } as any);
@@ -476,6 +576,82 @@ test("rechecks captured session after acquisition and immediately before CLI spa
   expect(x.children).toEqual([]);
   expect(x.acquireTarget).toHaveBeenCalledOnce();
   await tick(); expect(x.messages).toEqual([]);
+});
+
+test.each([
+  ["replacement", "stable-a", "stable-b"],
+  ["downgrade", "stable-a", undefined],
+  ["upgrade", undefined, "stable-b"],
+])("rejects a stable identity %s during acquisition without retrying", async (_change, before, after) => {
+  for (const changed of ["followed", "acquired"] as const) {
+    const x = setup();
+    x.followed[0]!.attachment.pairSessionId = before;
+    let release!: (target: { url: string; sessionId: string; pairSessionId?: string }) => void;
+    x.acquireTarget.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    x.start();
+    const executing = x.manager.execute({ code: "must_not_run" });
+    const f = x.followed[0]!;
+    const captured = { ...f.attachment };
+    if (changed === "followed") {
+      // The live watcher creates a new attachment, reusing the now-ready document.
+      x.followed[0] = { ...f, attachment: { ...captured, pairSessionId: after } };
+      expect(x.manager.resolveNotebook({})).toBe(f); // Debounced view still shows the old identity.
+    }
+    release(changed === "acquired" ? { ...captured, pairSessionId: after } : captured);
+    await expect(executing).rejects.toThrow("nothing was submitted");
+    expect(x.acquireTarget).toHaveBeenCalledOnce();
+    expect(x.spawns).toEqual([]);
+    expect(x.engage).not.toHaveBeenCalled();
+    expect(x.entries).toEqual([]);
+  }
+});
+
+test.each([
+  { url: "http://localhost:2800", sessionId: "kernel" },
+  { url: "http://localhost:2799", sessionId: "replacement" },
+])("rejects an acquired routing target different from the captured target", async acquired => {
+  const x = setup(); x.start();
+  x.acquireTarget.mockResolvedValueOnce(acquired);
+  await expect(x.manager.execute({ code: "must_not_run" })).rejects.toThrow("nothing was submitted");
+  expect(x.acquireTarget).toHaveBeenCalledOnce();
+  expect(x.spawns).toEqual([]);
+  expect(x.entries).toEqual([]);
+});
+
+test.each([
+  ["replacement", "stable-a", "stable-b"],
+  ["downgrade", "stable-a", undefined],
+  ["upgrade", undefined, "stable-b"],
+])("rejects a stable identity %s during the CLI probe without retrying", async (_change, before, after) => {
+  const x = setup("subscribed", { holdHelp: true });
+  x.followed[0]!.attachment.pairSessionId = before;
+  x.start();
+  const executing = x.manager.execute({ code: "must_not_run", yield_ms: 1000 });
+  await until(() => x.probes.length === 1);
+  const f = x.followed[0]!;
+  x.followed[0] = { ...f, attachment: { ...f.attachment, pairSessionId: after } };
+  expect(x.manager.resolveNotebook({})).toBe(f);
+  expect(x.followed[0]!.notebook).toBe(f.notebook);
+  expect(f.notebook.ready).toBe(true);
+  x.probes[0]!.stdout.write("--url --session --code-file --stream\n"); x.probes[0]!.finish();
+  const result = record(await executing);
+  expect(result.state).toBe("failed");
+  expect(result.summary).toContain("Nothing was submitted");
+  expect(x.children).toEqual([]);
+  expect(x.acquireTarget).toHaveBeenCalledOnce();
+  expect(x.probes).toHaveLength(1);
+});
+
+test("native busy exclusion still covers a replacement stable identity", async () => {
+  const x = setup();
+  x.followed[0]!.attachment.pairSessionId = "stable-a";
+  x.start();
+  await x.manager.execute({ code: "first", yield_ms: 0 });
+  x.followed[0]!.attachment.pairSessionId = "stable-b";
+  await expect(x.manager.execute({ code: "second" })).rejects.toThrow("Kernel is busy");
+  expect(x.acquireTarget).toHaveBeenCalledOnce();
+  expect(x.children).toHaveLength(1);
+  x.children[0]!.finish();
 });
 
 test("persistent identity and the exact registration leaf are required before dispatch", async () => {

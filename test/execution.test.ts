@@ -541,12 +541,14 @@ describe("bounded output, ownership and durable snapshots", () => {
 
   test("snapshot whitelist retains no source/command/cwd/env/token/child fields, including imported extras", async () => {
     const { host, native } = setup();
-    host.start(spec({ code: "private-do-not-persist-source" })); await flush();
+    const selected = { ...target, pairSessionId: "sess-selector", token: "fixture-secret" };
+    host.start(spec({ code: "private-do-not-persist-source", target: selected })); await flush();
     native.executions()[0]!.child.close();
     const saved = host.get(owner, "exec-1");
     const expectedKeys = ["version", "id", "owner", "target", "kind", "label", "state", "startedAt", "endedAt", "notification", "delivery", "detached", "exitCode", "signal", "stdout", "stderr", "stdoutOmittedBytes", "stderrOmittedBytes", "summary", "errors", "blocked"].sort();
     expect(Object.keys(saved).sort()).toEqual(expectedKeys);
-    expect(JSON.stringify(saved)).not.toContain("private-do-not-persist-source");
+    expect(saved.target.pairSessionId).toBe("sess-selector");
+    expect(JSON.stringify(saved)).not.toMatch(/private-do-not-persist-source|fixture-secret/u);
     const poisoned = Object.assign(structuredClone(saved), {
       id: "imported", code: "private-source", source: "private-source", env: { MARIMO_TOKEN: "fixture-secret" },
       token: "fixture-secret", command: ["private-bin"], cwd: "/private", child: {},
@@ -557,7 +559,8 @@ describe("bounded output, ownership and durable snapshots", () => {
     const restored = host.get(owner, "imported");
     expect(Object.keys(restored).sort()).toEqual(expectedKeys);
     expect(Object.keys(restored.owner).sort()).toEqual(["anchorId", "sessionId"]);
-    expect(Object.keys(restored.target).sort()).toEqual(["canonicalPath", "path", "sessionId", "url"]);
+    expect(Object.keys(restored.target).sort()).toEqual(["canonicalPath", "pairSessionId", "path", "sessionId", "url"]);
+    expect(restored.target.pairSessionId).toBe("sess-selector");
     expect(JSON.stringify(restored)).not.toMatch(/private-source|fixture-secret|MARIMO_TOKEN/u);
   });
 
@@ -596,11 +599,12 @@ describe("bounded output, ownership and durable snapshots", () => {
 
 describe("native exclusion, active-session bounds and activity", () => {
   test("native exclusivity is url+canonicalPath across owners, branches and captured kernel sessions", async () => {
-    const { host, native } = setup(); host.start(spec());
+    const { host, native } = setup(); host.start(spec({ target: { ...target, pairSessionId: "sess-old" } }));
     for (const url of [target.url + "/", "http://localhost:2718", "http://[::1]:2718/"]) {
       expect(() => host.start(spec({ id: `collision-${url}`, owner: { sessionId: "another-pi", anchorId: "another-branch" },
-        target: { ...target, url, path: "/symlink/notebook.py", sessionId: "new-kernel" } }))).toThrow(/busy.*marimo_watch/iu);
+        target: { ...target, url, path: "/symlink/notebook.py", sessionId: "new-kernel", pairSessionId: "sess-new" } }))).toThrow(/busy.*marimo_watch/iu);
     }
+    expect(() => host.start(spec({ id: "same-routing-replacement", target: { ...target, pairSessionId: "sess-new" } }))).toThrow(/busy.*marimo_watch/iu);
     host.start(spec({ id: "different-path", target: targets("different") }));
     host.start(spec({ id: "different-url", target: { ...target, url: "http://127.0.0.1:2719" } }));
     await flush();
@@ -722,6 +726,19 @@ describe("passive watch, observer pooling and all-mode deduplication", () => {
     expect(await host.watch(watchSpec({ id: "duplicate" }))).toMatchObject({ id: "watch-1", errors: [], target });
     expect(observerFactory).toHaveBeenCalledOnce();
     expect(native.spawn).not.toHaveBeenCalled();
+  });
+
+  test("replacement stable identity under one routing ID has its own pool and watch record", async () => {
+    const { host, observers } = setup();
+    const old = { ...target, pairSessionId: "sess-old" };
+    const replacement = { ...target, pairSessionId: "sess-new" };
+    await expect(host.watch(watchSpec({ target: old, seedBusyCells: ["busy"] }))).resolves.toMatchObject({ id: "watch-1", state: "running" });
+    await expect(host.watch(watchSpec({ id: "watch-new", target: replacement, seedBusyCells: ["busy"] }))).resolves.toMatchObject({ id: "watch-new", state: "running" });
+    expect(observers.map(o => o.options.target.pairSessionId)).toEqual(["sess-old", "sess-new"]);
+    observers[1]!.emit(wave("seeded-wave", "succeeded"));
+    expect(host.get(owner, "watch-new").state).toBe("succeeded");
+    expect(host.get(owner, "watch-1").state).toBe("running");
+    expect(observers[0]!.stop).not.toHaveBeenCalled();
   });
 
   test("concurrent watches share one pool, but exact captured sessions have independent observers", async () => {
@@ -887,6 +904,9 @@ test("owner listeners are session-scoped, errors isolated, and replaceable witho
 test("target keys normalize loopback URLs but retain canonical path and captured session identity", () => {
   expect(executionTargetKey({ ...target, url: "http://localhost:2718/", path: "/alias.py" })).toBe(executionTargetKey(target));
   expect(executionTargetKey({ ...target, sessionId: "another" })).not.toBe(executionTargetKey(target));
+  const modern = { ...target, pairSessionId: "sess-old" };
+  expect(executionTargetKey(modern)).not.toBe(executionTargetKey(target));
+  expect(executionTargetKey({ ...modern, pairSessionId: "sess-new" })).not.toBe(executionTargetKey(modern));
   expect(executionTargetKey(targets("another"))).not.toBe(executionTargetKey(target));
   for (const state of ["starting", "running", "reconnecting"] as const) expect(isExecutionTerminal(state)).toBe(false);
   for (const state of ["succeeded", "failed", "interrupted", "unknown"] as const) expect(isExecutionTerminal(state)).toBe(true);

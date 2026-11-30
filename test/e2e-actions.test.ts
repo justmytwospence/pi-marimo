@@ -9,7 +9,7 @@ import { ExecutionWaveObserver } from "../src/core/execution-observer.js";
 import { PackageClient } from "../src/core/packages.js";
 import type { CellOutput } from "../src/core/output.js";
 import { callFunction, fileText } from "../src/core/table-rpc.js";
-import { runCells, setUiValues } from "../src/core/kernel.js";
+import { kernelHeaders, runCells, setUiValues } from "../src/core/kernel.js";
 import { markCell, unmarkSelection } from "../src/ui/lens-mark.js";
 import { runScratch, type ScratchEvent } from "../src/core/kernel.js";
 import { notebookKey } from "../src/ui/identity.js";
@@ -446,7 +446,35 @@ test.skipIf(!live)("Pi saves and explicitly runs in the browser-owned lazy kerne
     kiosk: false, consumer_capabilities: { edit: true }, stable_session_id: sessions[0]!.pairSessionId,
   });
 
-  // Pi follows the existing consumer instead of opening a competing editor socket.
+  // Refuse discovery temporarily: the observer must not fall back to the browser ID.
+  let refuseLookup = true;
+  const streams: string[] = [];
+  const observerIo = {
+    ...fixture.io,
+    getJson: (...args: Parameters<typeof fixture.io.getJson>) =>
+      refuseLookup && new URL(args[0]).pathname === "/api/sessions" ? Promise.resolve(undefined) : fixture.io.getJson(...args),
+    stream: (...args: Parameters<typeof fixture.io.stream>) => {
+      streams.push(args[0]);
+      return fixture.io.stream(...args);
+    },
+  };
+  const observer = new ExecutionWaveObserver({
+    target: { url, path: file, sessionId, pairSessionId: sessions[0]!.pairSessionId }, io: observerIo, retryMs: 100,
+  });
+  onTestFinished(() => observer.stop());
+  observer.start();
+  await until(() => observer.snapshot().connection === "reconnecting");
+  expect(streams).toEqual([]);
+  refuseLookup = false;
+  await until(() => observer.snapshot().connection === "connected");
+  expect(streams.length).toBeGreaterThan(0);
+  for (const stream of streams) {
+    const id = new URL(stream).searchParams.get("session_id");
+    expect(id).toBeTruthy();
+    expect(id).not.toBe(sessionId);
+    expect(id).not.toBe(sessions[0]!.pairSessionId);
+  }
+
   const watcher = fixture.watch();
   const { attachment: target, notebook } = await fixture.follow(file, sessionId);
   const [seed, view, expensive] = notebook.ordered();
@@ -484,6 +512,36 @@ test.skipIf(!live)("Pi saves and explicitly runs in the browser-owned lazy kerne
     data: expect.objectContaining({ cell_id: view!.id, output: expect.objectContaining({ channel: "output", data: expect.stringContaining(">42</pre>") }) }),
   })), { timeout: 10_000 });
   await until(() => scalarResult(view!.output) === "42" && view!.status === "idle");
+  // Cycle both Pi observers without reconnecting the original browser socket.
+  observer.stop();
+  observer.start();
+  await until(() => observer.snapshot().connection === "connected");
+  await watcher.stop();
+  watcher.start();
+  await fixture.follow(file, sessionId);
+  observer.stop();
+  const nextCode = "view_probe = 43\nview_probe";
+  const sinceRestart = browser.messages.length;
+  await fixture.runPair(sessionId, `import marimo._code_mode as cm
+async with cm.get_context() as ctx:
+    _previous = ctx.cells[${JSON.stringify(view!.id)}].code
+    ctx.edit_cell(${JSON.stringify(view!.id)}, code=${JSON.stringify(nextCode)})
+`);
+  await vi.waitFor(() => expect(browser.messages.slice(sinceRestart)).toContainEqual(expect.objectContaining({
+    op: "notebook-document-transaction",
+    data: expect.objectContaining({ transaction: expect.objectContaining({
+      source: "code-mode", changes: expect.arrayContaining([{ type: "set-code", cellId: view!.id, code: nextCode }]),
+    }) }),
+  })), { timeout: 10_000 });
+  await fixture.runPair(sessionId, `import marimo._code_mode as cm
+async with cm.get_context() as ctx:
+    ctx.run_cell(${JSON.stringify(view!.id)})
+`);
+  await vi.waitFor(() => expect(browser.messages.slice(sinceRestart)).toContainEqual(expect.objectContaining({
+    op: "cell-op", data: expect.objectContaining({ cell_id: view!.id,
+      output: expect.objectContaining({ channel: "output", data: expect.stringContaining(">43</pre>") }) }),
+  })), { timeout: 10_000 });
+  expect(await fixture.io.getJson(`${url}/api/kernel/status`, await kernelHeaders(browserTarget), 2000)).toEqual({ state: "idle" });
   expect(expensive!.lastRunMs).toBeUndefined();
   expect(existsSync(sentinel)).toBe(false);
   expect(browser.connected).toBe(true);

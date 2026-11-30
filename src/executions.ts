@@ -45,6 +45,8 @@ export type ExecutionContext = Pick<ExtensionContext, "cwd"> & {
 };
 /** All notebook/server integration lives in index. No companion extension is consulted. */
 export interface ExecutionDependencies {
+  /** Live watcher state, independent of the debounced snapshot used for display. */
+  followed(): readonly Followed[];
   /** Apply explicit argv, remembered own-server argv/cwd, then serverCommand fallback. */
   command(followed: Followed, config: ExecutionConfig, cwd: string): { command: string[]; cwd: string };
   /** Existing writable-target path; may reuse followed.attachment without opening a new consumer. */
@@ -65,9 +67,12 @@ export interface ExecutionReply {
 
 const terminal = (r: ExecutionRecord): boolean => !["starting", "running", "reconnecting"].includes(r.state);
 const completionId = (id: string): string => `pi-marimo-execution:${id}`;
-const targetOf = (f: Followed): ExecutionTarget => ({ ...f.attachment, canonicalPath: f.canonicalPath ?? f.attachment.path });
+const targetOf = ({ attachment: { url, path, sessionId, pairSessionId }, canonicalPath }: Followed): ExecutionTarget =>
+  ({ url, path, canonicalPath: canonicalPath ?? path, sessionId, ...(pairSessionId === undefined ? {} : { pairSessionId }) });
 const busyCells = (f: Followed): string[] => [...f.notebook.cells.values()].filter(c => c.status === "running" || c.status === "queued").map(c => c.id);
 const sameTarget = (a: ExecutionTarget, b: ExecutionTarget): boolean => sameServer(a.url, b.url) && a.canonicalPath === b.canonicalPath && a.sessionId === b.sessionId;
+// Exact kernel identity for both dispatch currency and watch reuse, not native busy exclusion.
+const sameKernel = (a: ExecutionTarget, b: ExecutionTarget): boolean => sameTarget(a, b) && a.pairSessionId === b.pairSessionId;
 const reply = (text: string, details: Record<string, unknown>): ExecutionReply => ({ content: [{ type: "text", text }], details });
 const offNotice = "Automatic continuation is disabled by completion.mode=off.";
 
@@ -92,6 +97,7 @@ function savedRecord(value: unknown): value is ExecutionRecord {
   return !!r && r.version === 1 && typeof r.id === "string" && r.id.length > 0 &&
     !!owner && typeof owner.sessionId === "string" && owner.sessionId.length > 0 && typeof owner.anchorId === "string" && owner.anchorId.length > 0 &&
     !!target && [target.url, target.path, target.canonicalPath, target.sessionId].every(v => typeof v === "string" && v.length > 0) &&
+    (target.pairSessionId === undefined || (typeof target.pairSessionId === "string" && target.pairSessionId.length > 0)) &&
     (r.kind === "execute" || r.kind === "watch") && typeof r.label === "string" &&
     typeof r.state === "string" && ["starting", "running", "reconnecting", "succeeded", "failed", "interrupted", "unknown"].includes(r.state) &&
     typeof r.startedAt === "number" && Number.isFinite(r.startedAt) && (r.endedAt === undefined || typeof r.endedAt === "number" && Number.isFinite(r.endedAt)) &&
@@ -110,7 +116,6 @@ export class ExecutionSession {
   private followed: Followed[] = [];
   private release?: () => void;
   private policy?: ExecutionOwner;
-  private policyKey = "";
   private scheduled = false;
   private generation = 0;
   private fingerprints = new Map<string, string>();
@@ -216,7 +221,6 @@ export class ExecutionSession {
     this.release = undefined;
     if (this.policy) this.host?.observeAll(this.policy, [], false);
     this.policy = undefined;
-    this.policyKey = "";
     this.ctx = undefined;
     this.branchIds = undefined;
     this.followed = [];
@@ -232,15 +236,15 @@ export class ExecutionSession {
     if (!params.code.trim()) throw new Error("code must be nonempty.");
     const ms = params.yield_ms ?? DEFAULT_YIELD_MS;
     if (!Number.isInteger(ms) || ms < 0 || ms > MAX_YIELD_MS) throw new Error(`yield_ms must be an integer from 0 to ${MAX_YIELD_MS}.`);
-    const f = this.select(params);
+    const f = this.resolveNotebook(params);
     const original = targetOf(f);
-    const isCurrent = () => this.ctx === ctx && this.sessionId === sessionId && this.followed.some(o => o.notebook === f.notebook && o.connection === "connected" && o.notebook.ready && sameTarget(targetOf(o), original)) && !busyCells(f).length;
+    const isCurrent = () => this.ctx === ctx && this.sessionId === sessionId && this.deps.followed().some(o => o.notebook === f.notebook && o.connection === "connected" && o.notebook.ready && sameKernel(targetOf(o), original)) && !busyCells(f).length;
     this.assertNotBusy(f);
     const acquired = await this.deps.acquireTarget(f);
-    if (!isCurrent()) throw new Error("Notebook session changed or kernel is busy; nothing was submitted.");
-    this.assertNotBusy(f);
     const { pairSessionId: _attached, ...rest } = original;
     const target: ExecutionTarget = { ...rest, url: acquired.url, sessionId: acquired.sessionId, ...(acquired.pairSessionId ? { pairSessionId: acquired.pairSessionId } : {}) };
+    if (!sameKernel(target, original) || !isCurrent()) throw new Error("Notebook session changed or kernel is busy; nothing was submitted.");
+    this.assertNotBusy(f);
     const command = this.deps.command(f, this.config, ctx.cwd);
     const id = (this.deps.id ?? randomUUID)();
     const owner = this.register(id, target);
@@ -285,9 +289,9 @@ export class ExecutionSession {
 
   async watch(selector: ExecutionSelector = {}): Promise<ExecutionReply> {
     const { host, ctx, sessionId } = this.requireSession();
-    const f = this.select(selector);
+    const f = this.resolveNotebook(selector);
     const target = targetOf(f);
-    const existing = this.records().find(r => !terminal(r) && sameServer(r.target.url, target.url) && r.target.canonicalPath === target.canonicalPath && (r.kind === "execute" || r.target.sessionId === target.sessionId));
+    const existing = this.records().find(r => !terminal(r) && sameKernel(r.target, target));
     if (existing) {
       const current = existing.notification === "none" && this.config.completion.mode !== "off" ? host.subscribe(existing.owner, existing.id) : existing;
       this.persist(current);
@@ -318,6 +322,9 @@ export class ExecutionSession {
     const records = this.records();
     return reply(`${records.length ? records.map(r => `${r.id}: ${r.label} · ${r.state} · ${r.notification === "none" ? "not subscribed" : "subscribed"} · ${r.target.canonicalPath}`).join("\n") : "No marimo executions in this session/branch."}${this.disabled()}`, { records });
   }
+
+  /** Current branch records only; no session-history scan or authority change. */
+  compactionRecords(): ExecutionRecord[] { return this.records(); }
 
   unsubscribe(id: string): ExecutionReply {
     const { host } = this.requireSession();
@@ -373,12 +380,12 @@ export class ExecutionSession {
     return this.requireSession().host.get(r.owner, id);
   }
 
-  private select(selector: ExecutionSelector): Followed {
+  resolveNotebook(selector: ExecutionSelector): Followed {
     const connected = this.followed.filter(f => f.connection === "connected" && f.notebook.ready && (!selector.url || sameServer(selector.url, f.attachment.url)));
     let matches: Followed[];
     if (selector.notebook) {
       const requested = selector.notebook;
-      const absolute = resolve(this.ctx!.cwd, requested);
+      const absolute = this.ctx ? resolve(this.ctx.cwd, requested) : requested;
       matches = connected.filter(f => f.canonicalPath === requested || f.attachment.path === requested || f.canonicalPath === absolute || f.attachment.path === absolute);
       if (!matches.length && basename(requested) === requested) matches = connected.filter(f => basename(f.attachment.path) === requested || basename(f.canonicalPath ?? "") === requested);
     } else matches = connected.filter(f => f.engaged);
@@ -409,7 +416,6 @@ export class ExecutionSession {
     if (this.policy && (!enabled || !anchors.has(this.policy.anchorId))) {
       const old = this.policy;
       this.policy = undefined;
-      this.policyKey = "";
       this.host.observeAll(old, [], false);
     }
     if (!enabled) return;
@@ -422,9 +428,6 @@ export class ExecutionSession {
       this.policy = { sessionId: this.sessionId, anchorId };
     }
     const targets = this.followed.filter(f => f.engaged && f.connection === "connected" && f.notebook.ready).map(targetOf);
-    const key = JSON.stringify([this.policy, targets]);
-    if (key === this.policyKey) return;
-    this.policyKey = key;
     this.host.observeAll(this.policy, targets, true);
   }
 

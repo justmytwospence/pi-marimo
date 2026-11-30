@@ -11,7 +11,7 @@
 // session's current state (kernel-ready, then every cell's last messages), so
 // a fresh NotebookState is complete after the replay.
 
-import type { Cancellable, Io } from "./io.ts";
+import type { Cancellable, Io, StreamEnd } from "./io.ts";
 import { authHeaders } from "./registry.ts";
 
 export interface SseEvent {
@@ -94,12 +94,11 @@ export class SessionDecoder {
   }
 }
 
-export interface StreamResult {
+export type StreamResult =
   /** "closed": the server ended the stream with a close event. "ended": the stream dropped. */
-  kind: "closed" | "ended" | "http-error";
-  code?: number;
-  reason?: string;
-}
+  | { kind: "closed" | "ended" | "http-error"; code?: number; reason?: string }
+  | { kind: "identity-mismatch"; reason: string }
+  | { kind: "handshake-timeout"; reason: string };
 
 export interface StreamOptions {
   io: Io;
@@ -107,6 +106,9 @@ export interface StreamOptions {
   sessionId: string;
   file?: string;
   token?: string;
+  expectedStableSessionId?: string;
+  /** Deadline for an acceptable kernel-ready, independent of keepalive traffic. Defaults to 15 s. */
+  readyTimeoutMs?: number;
   onMessage: (op: string, data: unknown) => void;
 }
 
@@ -117,27 +119,79 @@ export function streamSession(options: StreamOptions): Cancellable<StreamResult>
   const params = Object.entries(query).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
   const parser = new SseParser();
   const decoder = new SessionDecoder();
-  let closed: StreamResult | undefined;
-  const stream = options.io.stream(
+  let expected = options.expectedStableSessionId;
+  let ready = false;
+  let stream: Cancellable<StreamEnd> | undefined;
+  let readyTimer: Cancellable<void> | undefined;
+  let settled = false;
+  let resolveDone!: (result: StreamResult) => void;
+  let rejectDone!: (error: unknown) => void;
+  const done = new Promise<StreamResult>((resolve, reject) => { resolveDone = resolve; rejectDone = reject; });
+  const clearReadyTimer = () => {
+    const timer = readyTimer;
+    readyTimer = undefined;
+    timer?.cancel();
+  };
+  const settle = () => {
+    if (settled) return false;
+    settled = true;
+    clearReadyTimer();
+    return true;
+  };
+  const close = (result: StreamResult) => {
+    if (!settle()) return;
+    // A transport can remain pending after cancellation. Report the local
+    // result and ignore callbacks without waiting for its teardown.
+    resolveDone(result);
+    stream?.cancel();
+  };
+  const cancel = () => close({ kind: "ended" });
+  stream = options.io.stream(
     `${options.url}/sse?${params}`,
     { Accept: "text/event-stream", ...authHeaders(options.token) },
     (text) => {
-      if (closed) return;
+      if (settled) return;
       for (const event of parser.push(text)) {
+        if (settled) return;
         if (event.event === "close") {
+          let result: StreamResult = { kind: "closed" };
           try {
             const body = JSON.parse(event.data) as { code?: number; reason?: string };
-            closed = { kind: "closed", code: body.code, reason: body.reason };
-          } catch {
-            closed = { kind: "closed" };
-          }
-          stream.cancel();
+            result = { kind: "closed", code: body.code, reason: body.reason };
+          } catch { /* No close metadata. */ }
+          close(result);
           return;
         }
-        for (const m of decoder.decode(event)) options.onMessage(m.op, m.data);
+        for (const m of decoder.decode(event)) {
+          if (settled) return;
+          if (m.op === "kernel-ready") {
+            const stable = rec(m.data).stable_session_id;
+            if (expected !== undefined && stable !== expected) {
+              close({ kind: "identity-mismatch", reason: "Notebook kernel changed before observation connected." });
+              return;
+            }
+            if (typeof stable === "string" && stable.trim()) expected = stable;
+            ready = true;
+            clearReadyTimer();
+          }
+          if (ready || expected === undefined) options.onMessage(m.op, m.data);
+        }
       }
     },
   );
-  const done = stream.done.then((end): StreamResult => closed ?? (end.ok ? { kind: "ended" } : { kind: "http-error", code: end.status }));
-  return { done, cancel: stream.cancel };
+  void stream.done.then(
+    end => { if (settle()) resolveDone(end.ok ? { kind: "ended" } : { kind: "http-error", code: end.status }); },
+    error => { if (settle()) rejectDone(error); },
+  );
+  // A host may hand us text synchronously, before it returns the handle.
+  if (settled) stream.cancel();
+  else if (!ready) {
+    const timer = options.io.sleep(options.readyTimeoutMs ?? 15_000);
+    readyTimer = timer;
+    void timer.done.then(() => {
+      if (readyTimer !== timer) return;
+      close({ kind: "handshake-timeout", reason: "Notebook observation timed out waiting for kernel readiness." });
+    });
+  }
+  return { done, cancel };
 }

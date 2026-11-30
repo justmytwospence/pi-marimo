@@ -21,6 +21,21 @@ const marimoCommand = () => process.env.PI_MARIMO_LIVE_MARIMO?.split(" ").filter
 const STDERR_LIMIT = 4096;
 const STOP_MS = 2000;
 
+/** Normalize the two WebSocket framings to the same kernel messages as the SSE watcher. */
+export function decodeBrowserFrame(data: unknown, decoder: SessionDecoder): Array<{ op: string; data: unknown }> {
+  if (typeof data !== "string") throw new Error("expected a JSON text frame");
+  const frame: unknown = JSON.parse(data);
+  if (frame && typeof frame === "object" && "data" in frame) {
+    if ("op" in frame && typeof frame.op === "string") return [{ op: frame.op, data: frame.data }];
+    if ("event" in frame && typeof frame.event === "string") {
+      const messages = decoder.decode({ event: frame.event, data: JSON.stringify(frame.data) });
+      // Public host events (including cell/document snapshots) need not emit kernel messages.
+      if (frame.event !== "marimo" || messages.length) return messages;
+    }
+  }
+  throw new Error("expected a legacy {op, data} or host {event, data} frame");
+}
+
 async function bounded<T>(work: Promise<T>, ms: number, timeout: () => Error): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
@@ -174,6 +189,7 @@ class LiveMarimo {
     address.protocol = "ws:";
     address.search = new URLSearchParams({ session_id: sessionId, file }).toString();
     const socket = new WebSocket(address);
+    const decoder = new SessionDecoder();
     const messages: Array<{ op: string; data: unknown }> = [];
     let problem: string | undefined;
     const closed = new Promise<CloseEvent>((resolve) => socket.addEventListener("close", resolve, { once: true }));
@@ -186,11 +202,7 @@ class LiveMarimo {
     socket.addEventListener("error", () => { problem ??= "connection error"; });
     socket.addEventListener("message", ({ data }) => {
       try {
-        const frame: unknown = typeof data === "string" ? JSON.parse(data) : undefined;
-        if (!frame || typeof frame !== "object" || !("op" in frame) || typeof frame.op !== "string" || !("data" in frame)) {
-          throw new Error("expected a JSON {op, data} text frame");
-        }
-        messages.push({ op: frame.op, data: frame.data });
+        messages.push(...decodeBrowserFrame(data, decoder));
       } catch (error) {
         problem ??= `invalid browser frame: ${String(error)}`;
       }

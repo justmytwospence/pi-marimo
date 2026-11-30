@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { expect, onTestFinished, test } from "vitest";
 import { interruptKernel, runCells } from "../src/core/kernel.js";
 import { PairInbox } from "../src/core/pair-inbox.js";
+import { SseParser } from "../src/core/sse.js";
 import { liveMarimoFixture, marimoEnabled } from "./live-marimo.js";
 
 const NOTEBOOK = `import marimo
@@ -37,16 +38,6 @@ if __name__ == "__main__":
     app.run()
 `;
 
-async function until<T>(check: () => T | undefined | false, ms = 60_000): Promise<T> {
-  const end = Date.now() + ms;
-  for (;;) {
-    const value = check();
-    if (value) return value;
-    if (Date.now() > end) throw new Error("timed out");
-    await new Promise((r) => setTimeout(r, 150));
-  }
-}
-
 test.skipIf(!marimoEnabled())("follows, runs and interrupts a notebook on this marimo (host path when it has one)", async () => {
   const fixture = liveMarimoFixture();
   const file = join(fixture.dir, "nb.py");
@@ -61,51 +52,64 @@ test.skipIf(!marimoEnabled())("follows, runs and interrupts a notebook on this m
   expect(f.notebook.ordered().map((c) => c.code.split("\n")[0])).toEqual(["import time", "time.sleep(1)", "z = y + 1"]);
 
   // Resolve the private host record before running.
-  const host = requireHost
-    ? await fixture.ready("host protocol registration", () => fixture.findHost(url))
-    : f.attachment.notebookId ? await fixture.findHost(url) : undefined;
-  if (requireHost) expect(f.attachment.notebookId).toBeTruthy();
+  const notebookId = f.attachment.notebookId;
+  if (requireHost) expect(notebookId).toBeTruthy();
+  const host = notebookId ? await fixture.ready("host protocol registration", () => fixture.findHost(url)) : undefined;
   const findHost = async () => host;
-  const target = { url, sessionId: f.attachment.sessionId, ...(f.attachment.notebookId ? { notebookId: f.attachment.notebookId } : {}) };
+  const target = { url, sessionId: f.attachment.sessionId, ...(notebookId ? { notebookId } : {}) };
   const [, slow, last] = f.notebook.ordered();
 
   // Run everything through whichever path this marimo supports.
   await runCells(target, f.notebook.ordered().map((c) => ({ id: c.id, code: c.code })), undefined, undefined, findHost);
-  await until(() => f.notebook.cells.get(last!.id)?.output?.codeBlocks?.some((b) => b.source === "2"));
-  expect(f.notebook.cells.get(slow!.id)?.console?.some((l) => l.text.includes("hello"))).toBe(true);
+  await expect.poll(() => f.notebook.cells.get(last!.id)?.output, {
+    message: `Pi watcher received the last cell's result after the ${host ? "host" : "legacy"} run`, timeout: 15_000,
+  }).toMatchObject({ codeBlocks: expect.arrayContaining([{ source: "2" }]) });
+  await expect.poll(() => f.notebook.cells.get(slow!.id)?.console?.map((line) => line.text), {
+    message: "the slow cell published its stdout", timeout: 15_000,
+  }).toContainEqual(expect.stringContaining("hello"));
 
   // And an interrupt, which must be accepted (a run of the slow cell is in flight or just ended).
   await runCells(target, [{ id: slow!.id, code: slow!.code }], undefined, undefined, findHost);
   await interruptKernel(target, undefined, undefined, findHost);
-  if (host && f.attachment.notebookId) {
+  if (host && notebookId) {
     // Pi attaches as an agent: marimo lists it on the notebook.
     const inbox = new PairInbox({ onMessage: () => {}, identity: "pi-marimo-e2e", findHost });
     onTestFinished(() => inbox.dispose());
-    inbox.sync([{ serverUrl: url, notebookId: f.attachment.notebookId, path: file }]);
+    inbox.sync([{ serverUrl: url, notebookId, path: file }]);
     try {
-      await until(() => inbox.attachedKeys().length === 1, 15_000);
-      const res = await fetch(`${host.url}/notebooks/${f.attachment.notebookId}/events?types=attachment`, {
+      await expect.poll(() => inbox.attachedKeys(), {
+        message: "the PairInbox attached through the host API", timeout: 15_000,
+      }).toHaveLength(1);
+      const res = await fetch(`${host.url}/notebooks/${encodeURIComponent(notebookId)}/events?types=attachment`, {
         headers: { Authorization: `Bearer ${host.token}`, Accept: "text/event-stream" },
         signal: AbortSignal.any([fixture.signal, AbortSignal.timeout(15_000)]),
       });
       expect(res.ok).toBe(true);
       const reader = res.body!.getReader();
       const decoder = new TextDecoder();
-      let text = "";
+      const parser = new SseParser();
+      const attachments: unknown[] = [];
+      let snapshotReady = false;
       try {
-        while (!text.includes("event: ready")) {
+        while (!snapshotReady) {
           const { value, done } = await reader.read();
           if (done) break;
-          text += decoder.decode(value, { stream: true });
+          for (const event of parser.push(decoder.decode(value, { stream: true }))) {
+            if (event.event === "ready") {
+              snapshotReady = true;
+              break;
+            }
+            if (event.event === "attachment") attachments.push(JSON.parse(event.data));
+          }
         }
       } finally {
         await reader.cancel().catch(() => {});
         reader.releaseLock();
       }
-      expect(text).toContain("event: ready");
-      expect(text).toContain('"identity":"pi-marimo-e2e"');
-      expect(text).toContain('"kind":"agent"');
-      expect(text).toContain('"name":"Pi"');
+      expect(snapshotReady).toBe(true);
+      expect(attachments).toContainEqual(expect.objectContaining({
+        attachment: expect.objectContaining({ identity: "pi-marimo-e2e", kind: "agent", name: "Pi" }),
+      }));
     } finally { inbox.dispose(); }
   }
   if (host) expect(host.url).toContain("/api/marimo/v1");

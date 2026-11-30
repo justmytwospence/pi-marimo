@@ -9,6 +9,12 @@ Ask about a cell, review what the agent changed, and see what the agent sees.
 - **Scratchpad (`:`).** Run Python against the notebook's globals without changing a cell; what it prints streams above the prompt.
 - **Lens marks (`m`).** With [marimo-lens](https://marimo-team.github.io/marimo-lens/) in the notebook, `m` marks the cell with a note, as pointing at it in the browser does; the agent's Lens skill reads it.
 
+## Browser and Pi together
+
+Pi can observe the same kernel as a browser, whether the browser or Pi connected first. Pi uses its own observer identity rather than replacing the browser's connection. Marimo determines each client's editor or interactor capabilities; connecting Pi first does not grant the browser extra editing permissions.
+
+If multiple kernels hold the same notebook, or Pi cannot verify which kernel it would observe, observation is refused rather than risking the browser connection or showing another kernel's state. Use `/marimo diagnose [notebook]` to inspect the connection and observed cell statuses without running Python. It does not inspect the browser or prove that a chart painted. Source delivery, execution and browser rendering are separate: in lazy mode, saved but unrun edits leave the old output until explicitly run. Do not rerun expensive cells merely to diagnose synchronization.
+
 ## Reverting the agent's changes
 
 `c` / `C` jump between the cells the agent changed since your last message, and `d` shows the change as a diff. Under the diff, pi-marimo lists the cells that rerun when the cell runs (its dataflow descendants).

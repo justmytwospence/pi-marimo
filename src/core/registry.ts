@@ -4,7 +4,7 @@
 // $XDG_STATE_HOME/marimo/servers (marimo/_server/server_registry.py). A
 // token-protected server is reached with MARIMO_TOKEN.
 
-import type { Io } from "./io.ts";
+import { type Io, normalize } from "./io.ts";
 
 export interface NotebookSession {
   url: string;
@@ -38,35 +38,107 @@ export async function serverUrls(io: Io): Promise<string[]> {
   return urls;
 }
 
-export async function listSessions(io: Io, url: string, token?: string): Promise<NotebookSession[]> {
+export const OBSERVER_LOOKUP_UNAVAILABLE = "Cannot safely observe this notebook: session lookup unavailable or target changed.";
+const MULTIPLE_HOLDERS = "Cannot safely observe this notebook: multiple kernels hold the same file; refusing to reuse an editor connection ID.";
+
+export async function listSessions(io: Io, url: string, token?: string, options: { strict?: boolean } = {}): Promise<NotebookSession[]> {
+  return (await readSessions(io, url, token, options)).server.sessions;
+}
+
+async function readSessions(io: Io, url: string, token: string | undefined, options: { strict?: boolean }): Promise<{ server: ServerSessions; untitledIds: string[] }> {
   const body = await io.getJson(`${url}/api/sessions`, authHeaders(token), 2000);
-  if (body === null || typeof body !== "object") return [];
-  return Object.entries(body as Record<string, Record<string, unknown> | null>).flatMap(([sessionId, info]) => {
+  const untitledIds: string[] = [];
+  if (body === null || typeof body !== "object" || (options.strict && Array.isArray(body))) {
+    if (options.strict) throw new Error(OBSERVER_LOOKUP_UNAVAILABLE);
+    return { server: { url, sessions: [], unavailable: true }, untitledIds };
+  }
+  const sessions = Object.entries(body as Record<string, Record<string, unknown> | null>).flatMap(([sessionId, info]) => {
     const path = typeof info?.path === "string" ? info.path : typeof info?.filename === "string" ? info.filename : "";
+    const stable = info?.session_id;
+    const untitled = info?.path === null && info.filename === null;
+    if (options.strict && (!sessionId.trim()
+      || (stable !== undefined && (typeof stable !== "string" || !stable.trim()))
+      || (!untitled && (!path.trim() || [info?.path, info?.filename].some(field => field != null && typeof field !== "string"))))) {
+      throw new Error(OBSERVER_LOOKUP_UNAVAILABLE);
+    }
+    if (untitled) {
+      untitledIds.push(sessionId);
+      if (typeof stable === "string") untitledIds.push(stable);
+      return [];
+    }
     if (!path) return [];
     return [{
       url, sessionId, path,
       ...(typeof info?.notebook_id === "string" ? { notebookId: info.notebook_id } : {}),
-      ...(typeof info?.session_id === "string" && info.session_id ? { pairSessionId: info.session_id } : {}),
+      ...(typeof stable === "string" && stable ? { pairSessionId: stable } : {}),
     }];
   });
+  return { server: { url, sessions }, untitledIds };
+}
+
+type ObserverTarget = Pick<NotebookSession, "url" | "path" | "sessionId" | "pairSessionId">;
+
+export interface ObserverConnection {
+  consumerId: string;
+  expectedStableSessionId?: string;
+}
+
+/** File routing is safe only for a unique holder. An editor's id would replace its consumer. */
+export async function resolveObserverConnection(io: Io, target: ObserverTarget, ownId: string, token?: string): Promise<ObserverConnection> {
+  let sessions: NotebookSession[];
+  let untitledIds: string[];
+  let holders: NotebookSession[];
+  try {
+    const listing = await readSessions(io, target.url, token, { strict: true });
+    sessions = listing.server.sessions;
+    untitledIds = listing.untitledIds;
+    const canonical = async (path: string): Promise<string> => {
+      if (!path.trim()) throw new Error(OBSERVER_LOOKUP_UNAVAILABLE);
+      const real = await io.realpath(path);
+      // Io may return the original path on failure. Check it when the host can.
+      if (!real || (real === path && io.exists && !(await io.exists(path)))) throw new Error(OBSERVER_LOOKUP_UNAVAILABLE);
+      return normalize(real);
+    };
+    const file = await canonical(target.path);
+    const files = await Promise.all(sessions.map(s => canonical(s.path)));
+    holders = sessions.filter((_, i) => files[i] === file);
+  } catch {
+    throw new Error(OBSERVER_LOOKUP_UNAVAILABLE);
+  }
+  if (!ownId.trim() || untitledIds.includes(ownId) || sessions.some(s => s.sessionId === ownId || s.pairSessionId === ownId)) {
+    throw new Error("Cannot safely observe this notebook: observer connection ID collision.");
+  }
+  if (holders.length > 1) throw new Error(MULTIPLE_HOLDERS);
+  const holder = holders[0];
+  if (!holder || holder.sessionId !== target.sessionId || (target.pairSessionId !== undefined && holder.pairSessionId !== target.pairSessionId)) {
+    throw new Error(OBSERVER_LOOKUP_UNAVAILABLE);
+  }
+  return { consumerId: ownId, ...(holder.pairSessionId ? { expectedStableSessionId: holder.pairSessionId } : {}) };
 }
 
 /** A running server and the notebook sessions open on it (none: nobody has the notebook open). */
 export interface ServerSessions {
   url: string;
   sessions: NotebookSession[];
+  /** The server did not return a session listing; this is not evidence that it is idle. */
+  unavailable?: true;
+}
+
+interface ScanOptions {
+  token?: string;
+  extraUrls?: string[];
+  strict?: boolean;
 }
 
 /** Every registered server (plus any extra server URLs) with its open sessions. */
-export async function scanServers(io: Io, options: { token?: string; extraUrls?: string[] } = {}): Promise<ServerSessions[]> {
+export async function scanServers(io: Io, options: ScanOptions = {}): Promise<ServerSessions[]> {
   const urls = new Set(await serverUrls(io));
   for (const url of options.extraUrls ?? []) urls.add(url.replace(/\/$/, ""));
-  return Promise.all([...urls].map(async (url) => ({ url, sessions: await listSessions(io, url, options.token) })));
+  return Promise.all([...urls].map(async url => (await readSessions(io, url, options.token, options)).server));
 }
 
 /** Every notebook session open on every registered server, plus any extra server URLs. */
-export async function findNotebooks(io: Io, options: { token?: string; extraUrls?: string[] } = {}): Promise<NotebookSession[]> {
+export async function findNotebooks(io: Io, options: ScanOptions = {}): Promise<NotebookSession[]> {
   return (await scanServers(io, options)).flatMap((s) => s.sessions);
 }
 

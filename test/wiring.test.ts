@@ -9,6 +9,8 @@ import type { ChildProcess } from "node:child_process";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { Cancellable, Io, StreamEnd } from "../src/core/io.js";
+import { NotebookState } from "../src/core/notebook.js";
+import { MarimoWatcher, type Followed } from "../src/core/watcher.js";
 import { statusIcon } from "../src/ui/status.js";
 
 const CWD = "/w";
@@ -20,7 +22,7 @@ vi.mock("@earendil-works/pi-coding-agent", async importOriginal => ({
 }));
 
 /** A marimo server with one session (`/w/nb.py`, unless a test adds more) whose /sse streams the test feeds. */
-const server = vi.hoisted(() => ({ feeds: [] as Array<(text: string) => void>, urls: [] as string[], sessions: {} as Record<string, { path: string }> }));
+const server = vi.hoisted(() => ({ feeds: [] as Array<(text: string) => void>, urls: [] as string[], sessions: {} as Record<string, { path: string; session_id?: string }> }));
 
 vi.mock("../src/core/node-io.js", () => ({
   nodeIo: (): Io => ({
@@ -213,7 +215,7 @@ function setup(branch: unknown[] = [], mode = "tui", fullscreen = false) {
   const entries: Array<{ type: string; customType: string; data: any }> = [];
   const getBranch = () => [...branch, ...entries].map((entry, index) => ({ ...(entry as object), id: (entry as { id?: string }).id ?? `entry-${index}` }));
   const statuses = new Map<string, string | undefined>();
-  const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+  const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void>; getArgumentCompletions?: (prefix: string) => Promise<Array<{ value: string }>> }>();
   const tools = new Map<string, any>();
   const messageRenderers = new Map<string, any>();
   const notes: Array<[string, string | undefined]> = [];
@@ -280,7 +282,7 @@ function setup(branch: unknown[] = [], mode = "tui", fullscreen = false) {
   };
   /** Runs `/name args` as pi would. */
   const command = (name: string, args: string) => commands.get(name)!.handler(args, ctx);
-  return { pi, prompt, fire, sent, of, widgets, customs, pillText, ui, tui, ctx, entries, statuses, handlers, command, notes, tools, messageRenderers };
+  return { pi, prompt, fire, sent, of, widgets, customs, pillText, ui, tui, ctx, entries, statuses, handlers, command, commands, notes, tools, messageRenderers };
 }
 
 const pair = `bash .agents/skills/marimo-pair/scripts/execute-code.sh --url ${SERVER} --file nb.py - <<'PY'\nfit()\nPY`;
@@ -307,6 +309,100 @@ async function startRun(x: ReturnType<typeof setup>) {
   x.pi.events.emit("bg:tasks", { tasks: [job("running"), serverTask] });
   await x.fire("agent_settled");
 }
+
+test("diagnose is read-only, selects only unique notebook names, and reports unavailable registry", async () => {
+  const x = setup();
+  const attach = vi.spyOn(HeadlessSessions.prototype, "attach");
+  const refresh = vi.spyOn(MarimoWatcher.prototype, "refresh");
+  const list = vi.spyOn(MarimoWatcher.prototype, "list");
+  const followed = vi.spyOn(MarimoWatcher.prototype, "followed");
+  const first: Followed = { attachment: { url: SERVER, path: "/a/nb.py", sessionId: "one" }, canonicalPath: "/a/nb.py", notebook: new NotebookState(), connection: "connected", current: true, touchedAt: 0 };
+  const second = { ...first, attachment: { ...first.attachment, path: "/b/nb.py", sessionId: "two" }, canonicalPath: "/b/nb.py" };
+  try {
+    await x.fire("session_start");
+    followed.mockReturnValue([first, second]);
+    list.mockResolvedValue([first.attachment, second.attachment]);
+    refresh.mockClear(); attach.mockClear(); list.mockClear();
+    expect((await x.commands.get("marimo")!.getArgumentCompletions!("diag")).map(c => c.value)).toContain("diagnose");
+    await x.command("marimo", "diagnose nb.py");
+    expect(x.notes.at(-1)?.[0]).toContain("ambiguous");
+    await x.command("marimo", "diagnose absent.py");
+    expect(x.notes.at(-1)?.[0]).toContain("no followed notebook");
+    expect(list).not.toHaveBeenCalled();
+    await x.command("marimo", "diagnose /a/nb.py");
+    expect(x.of("message").at(-1)).toMatchObject({ message: { customType: "pi-marimo-diagnostics", display: true, content: expect.stringContaining("/a/nb.py") }, options: { triggerTurn: false } });
+    expect(x.of("message").at(-1).message.content).not.toContain("/b/nb.py");
+    followed.mockReturnValue([first]);
+    await x.command("marimo", "diagnose nb.py");
+    expect(x.of("message").at(-1).message.content).toContain("/a/nb.py");
+    followed.mockReturnValue([first, second]);
+    list.mockRejectedValueOnce(new Error("private token"));
+    await x.command("marimo", "diagnose");
+    expect(x.of("message").at(-1).message.content).toContain("Registry: unavailable");
+    expect(x.of("message").at(-1).message.content).not.toContain("private token");
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(refresh).not.toHaveBeenCalled(); expect(attach).not.toHaveBeenCalled();
+    const messages = x.of("message").length;
+    await x.command("marimo", "show");
+    expect(x.of("message")).toHaveLength(messages);
+  } finally {
+    followed.mockRestore(); list.mockRestore(); refresh.mockRestore(); attach.mockRestore();
+    await x.fire("session_shutdown");
+  }
+});
+
+test("diagnose keeps the pre-lookup observation when the watcher retargets during registry lookup", async () => {
+  const x = setup();
+  const registry = Promise.withResolvers<Awaited<ReturnType<MarimoWatcher["list"]>>>();
+  let owner: MarimoWatcher | undefined;
+  const list = vi.spyOn(MarimoWatcher.prototype, "list").mockImplementationOnce(function (this: MarimoWatcher) {
+    owner = this;
+    return registry.promise;
+  });
+  const path = `${CWD}/nb.py`;
+  server.sessions = { s1: { path, session_id: "old-stable" } };
+  const feed = (op: string, data: unknown) => server.feeds.at(-1)!(`data: ${JSON.stringify({ op, data })}\n\n`);
+  const edit = (cellId: string, code: string) => feed("notebook-document-transaction", {
+    transaction: { source: "browser", changes: [{ type: "set-code", cellId, code }] },
+  });
+  let pending: Promise<void> | undefined;
+  try {
+    await x.fire("session_start");
+    await until(() => server.feeds.length === 1);
+    feed("kernel-ready", { cell_ids: ["old-cell"], codes: ["x = 1"], last_executed_code: { "old-cell": "x = 1" }, stable_session_id: "old-stable" });
+    edit("old-cell", "x = 2");
+
+    pending = x.command("marimo", "diagnose nb.py");
+    expect(list).toHaveBeenCalledExactlyOnceWith({ strict: true });
+    expect(x.of("message")).toHaveLength(0);
+    const before = owner!.followed()[0]!;
+    expect(before.notebook.seq).toBe(1);
+
+    server.sessions = { s2: { path, session_id: "new-stable" } };
+    owner!.refresh();
+    await until(() => server.feeds.length === 2);
+    feed("kernel-ready", { cell_ids: ["new-cell"], codes: ["y = 1"], last_executed_code: { "new-cell": "y = 1" }, stable_session_id: "new-stable" });
+    edit("new-cell", "y = 2");
+    const after = owner!.followed()[0]!;
+    expect(after.attachment.sessionId).toBe("s2");
+    expect(after.notebook).toBe(before.notebook); // Retarget mutates the existing observed document.
+    expect(after.notebook.seq).toBe(2);
+
+    registry.resolve([{ url: SERVER, path, sessionId: "s2", pairSessionId: "new-stable" }]);
+    await pending;
+    const out = x.of("message").at(-1).message.content;
+    expect(out).toContain("Selected routing ID: s1; stable ID: old-stable");
+    expect(out).toContain("Listed kernels: s2 (stable: new-stable)");
+    expect(out).toContain("Observed document sequence: 1");
+    expect(out).toContain("old-cell: edited-not-run");
+    expect(out).not.toContain("new-cell");
+  } finally {
+    registry.resolve([]);
+    await pending;
+    list.mockRestore();
+    await x.fire("session_shutdown");
+  }
+});
 
 test("native tools register and slash commands display results without starting an agent turn", async () => {
   const x = setup([], "rpc");
@@ -698,6 +794,53 @@ test("agent target signals only actual clear legacy dispatches and isolates list
     expect(a.agentTarget()).toBeUndefined();
     expect(a.notebookStates.size).toBe(0);
   } finally { view?.dispose(); await x.fire("session_shutdown"); }
+});
+
+class NativeChild extends EventEmitter {
+  pid = 123;
+  stdin = new PassThrough(); stdout = new PassThrough(); stderr = new PassThrough();
+  kill = vi.fn(() => true);
+  finish() { this.emit("close", 0, null); }
+}
+
+test("native dispatch checks the live watcher when the ready document outlives its cached attachment", async () => {
+  const x = setup();
+  const original = MarimoWatcher.prototype.followed;
+  let current: Followed | undefined;
+  const followed = vi.spyOn(MarimoWatcher.prototype, "followed").mockImplementation(function (this: MarimoWatcher) {
+    return current ? [current] : original.call(this);
+  });
+  const update = vi.spyOn(ExecutionSession.prototype, "update");
+  const probe = Promise.withResolvers<NativeChild>();
+  const spawn = vi.fn((_command, args: string[]) => {
+    const child = new NativeChild();
+    if (args.includes("--help")) probe.resolve(child);
+    else queueMicrotask(() => child.finish());
+    return child as unknown as ChildProcess;
+  });
+  const host = new ExecutionHost({ spawn, observerFactory: () => ({ start() {}, stop() {}, snapshot: () => ({ connection: "connected" }) }) });
+  executionBoundary.host = host;
+  let view: any;
+  try {
+    const nb = await followedNotebook(x); view = nb.view;
+    const f: Followed = nb.f;
+    const before = { ...f, attachment: { ...f.attachment, pairSessionId: "sess-a" } };
+    current = before;
+    await x.fire("before_agent_start");
+    const pending = x.tools.get("marimo_execute").execute("plain-native", { code: "must_not_run", notebook: "nb.py", yield_ms: 1000 });
+    const child = await Promise.race([probe.promise, pending.then(() => { throw new Error("Exited before the CLI probe"); })]);
+    current = { ...before, attachment: { ...before.attachment, pairSessionId: "sess-b" } };
+    expect(update.mock.calls.at(-1)?.[0][0]).toBe(before);
+    expect(current.notebook).toBe(before.notebook);
+    expect(current.notebook.ready).toBe(true);
+    child.stdout.write("--url --session --code-file --stream");
+    child.finish();
+    expect((await pending).details).toMatchObject({ state: "failed", summary: expect.stringContaining("Nothing was submitted") });
+    expect(spawn.mock.calls.map(([, args]) => args.includes("--help"))).toEqual([true]);
+  } finally {
+    update.mockRestore(); followed.mockRestore();
+    view?.dispose(); await x.fire("session_shutdown"); host.dispose(); executionBoundary.host = undefined;
+  }
 });
 
 test("native dispatch publishes at acceptance, not selection, observation or completion", async () => {

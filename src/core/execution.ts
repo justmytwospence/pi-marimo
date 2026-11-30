@@ -84,9 +84,9 @@ export interface ExecutionHostOptions {
 export function isExecutionTerminal(state: ExecutionState): boolean {
   return state !== "starting" && state !== "running" && state !== "reconnecting";
 }
-/** Exact observer target. Native exclusivity deliberately ignores the captured session ID. */
+/** Exact observer target. Native exclusivity deliberately ignores captured session IDs. */
 export function executionTargetKey(target: ExecutionTarget): string {
-  return JSON.stringify([serverKey(target.url), target.canonicalPath, target.sessionId]);
+  return JSON.stringify([serverKey(target.url), target.canonicalPath, target.sessionId, target.pairSessionId]);
 }
 function serverKey(url: string): string {
   return url.replace(/\/+$/, "").replace("://localhost", "://127.0.0.1").replace("://[::1]", "://127.0.0.1");
@@ -150,12 +150,17 @@ function boundedEvidence(values: string[]): string[] {
   return tail.text ? tail.text.split("\n") : [];
 }
 
+function copyTarget({ url, path, canonicalPath, sessionId, pairSessionId }: ExecutionTarget): ExecutionTarget {
+  // The stable pair selector is a public session ID, not an authentication token.
+  return { url, path, canonicalPath, sessionId, ...(typeof pairSessionId === "string" && pairSessionId ? { pairSessionId } : {}) };
+}
+
 /** Explicit whitelist also protects persisted snapshots from accidentally retaining code or credentials. */
 function copy(record: ExecutionRecord): ExecutionRecord {
   return {
     version: 1, id: record.id,
     owner: { sessionId: record.owner.sessionId, anchorId: record.owner.anchorId },
-    target: { url: record.target.url, path: record.target.path, canonicalPath: record.target.canonicalPath, sessionId: record.target.sessionId },
+    target: copyTarget(record.target),
     kind: record.kind, label: record.label, state: record.state, startedAt: record.startedAt, endedAt: record.endedAt,
     notification: record.notification, delivery: record.delivery, detached: record.detached,
     exitCode: record.exitCode, signal: record.signal,
@@ -223,7 +228,7 @@ export class ExecutionHost {
     const entry: Entry = { record, foreground: true };
     this.records.set(record.id, entry);
     // Capture argv/cwd/identity now, not mutable adapter state after the asynchronous probe.
-    const captured = { ...spec, command: [...spec.command], owner: { ...spec.owner }, target: { ...spec.target } };
+    const captured = { ...spec, command: [...spec.command], owner: { ...spec.owner }, target: copyTarget(spec.target) };
     this.changed(record);
     void this.launch(entry, captured);
     return copy(record);
@@ -383,9 +388,16 @@ export class ExecutionHost {
     if (!enabled || !targets.length) { this.policies.delete(key); return; }
     this.policies.set(key, { owner: { ...owner }, keys: wanted });
     for (const target of targets) {
+      const targetKey = executionTargetKey(target);
       const pool = this.pool(target, []);
+      const added = !pool.policies.has(key);
       pool.policies.add(key);
-      this.onWave(executionTargetKey(target), pool.snapshot);
+      if (pool.snapshot.connection === "stopped") {
+        // Retain the observer's verified identity and replay history. Restart only
+        // observation; terminal records and their delivery claims stay terminal.
+        pool.observer.start();
+        if (this.pools.get(targetKey) === pool) this.onWave(targetKey, pool.observer.snapshot());
+      } else if (added) this.onWave(targetKey, pool.snapshot);
     }
   }
 
@@ -486,7 +498,7 @@ export class ExecutionHost {
     if (active.length >= 32) throw new Error("Too many active executions (32); nothing was submitted.");
   }
   private newRecord(id: string, owner: ExecutionOwner, target: ExecutionTarget, kind: ExecutionRecord["kind"], label: string, notification: ExecutionRecord["notification"]): ExecutionRecord {
-    return { version: 1, id, owner: { ...owner }, target: { ...target }, kind, label: clean(label), state: "starting", startedAt: this.now(),
+    return { version: 1, id, owner: { ...owner }, target: copyTarget(target), kind, label: clean(label), state: "starting", startedAt: this.now(),
       notification, delivery: notification === "none" ? "suppressed" : "pending", detached: false,
       stdout: "", stderr: "", stdoutOmittedBytes: 0, stderrOmittedBytes: 0, errors: [], blocked: [] };
   }
@@ -646,8 +658,8 @@ export class ExecutionHost {
       existing.observer.stop();
     } else if (existing) return existing;
     // Install the pool before start: fake observers and replay may call back synchronously.
-    const pool: Pool = { target: { ...target }, observer: undefined!, records: new Set(), policies: existing?.policies ?? new Set(), waiters: new Set(), snapshot: { connection: "connecting" }, represented: new Map() };
-    const observer = this.observerFactory({ target: { url: target.url, path: target.path, sessionId: target.sessionId }, now: this.now, id: this.id,
+    const pool: Pool = { target: copyTarget(target), observer: undefined!, records: new Set(), policies: existing?.policies ?? new Set(), waiters: new Set(), snapshot: { connection: "connecting" }, represented: new Map() };
+    const observer = this.observerFactory({ target: { url: target.url, path: target.path, sessionId: target.sessionId, pairSessionId: target.pairSessionId }, now: this.now, id: this.id,
       seedBusyCells: [...seedBusyCells], onChange: (snapshot) => { if (this.pools.get(key) === pool) this.onWave(key, snapshot); } });
     pool.observer = observer;
     this.pools.set(key, pool);

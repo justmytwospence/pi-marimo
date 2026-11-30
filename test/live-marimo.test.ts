@@ -2,7 +2,8 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, test, vi } from "vitest";
-import { liveMarimoFixture, marimoEnabled } from "./live-marimo.js";
+import { SessionDecoder } from "../src/core/sse.js";
+import { decodeBrowserFrame, liveMarimoFixture, marimoEnabled } from "./live-marimo.js";
 
 const fake = fileURLToPath(new URL("./fixtures/fake-live-marimo.mjs", import.meta.url));
 const fixtureFor = (mode: string) => liveMarimoFixture([process.execPath, fake, mode]);
@@ -24,8 +25,26 @@ posixTest("an opted-in missing executable fails rather than skipping", async () 
   await expect(fixture.start(fixture.dir)).rejects.toThrow(/live marimo waiting.*could not run .* ENOENT/);
 });
 
-posixTest("HTTP, a registered session, and kernel readiness are distinct phases", async () => {
-  const fixture = fixtureFor("gated");
+test("browser frames carry kernel notifications in both legacy and host framing", () => {
+  const decoder = new SessionDecoder();
+  const legacy = { op: "cell-op", data: { cell_id: "cell", output: null } };
+  expect(decodeBrowserFrame(JSON.stringify(legacy), decoder)).toEqual([legacy]);
+  const host = (event: string, data: unknown) => decodeBrowserFrame(JSON.stringify({ event, data }), decoder);
+  expect(host("cell", { cell: { id: "cell", code: "x = 1" } })).toEqual([]);
+  expect(host("document", { document: { order: ["cell"] } })).toEqual([]);
+  expect(host("ready", {})).toEqual([]);
+  expect(host("marimo", { marimo: { op: "kernel-ready", stable_session_id: "stable" } })).toEqual([{
+    op: "kernel-ready", data: { op: "kernel-ready", cell_ids: ["cell"], codes: ["x = 1"], names: ["_"], configs: [{}], stable_session_id: "stable" },
+  }]);
+  expect(host("marimo", { marimo: { op: "cell-op", ...legacy.data } })).toEqual([
+    { op: legacy.op, data: { op: legacy.op, ...legacy.data } },
+  ]);
+  expect(() => host("marimo", {})).toThrow(/expected a legacy .* or host/);
+  expect(() => decodeBrowserFrame("{}", decoder)).toThrow(/expected a legacy .* or host/);
+});
+
+posixTest.each(["gated", "gated-host"])("HTTP, a registered session, and kernel readiness are distinct phases (%s)", async (mode) => {
+  const fixture = fixtureFor(mode);
   const file = join(fixture.dir, "fixture.py");
   writeFileSync(file, "# synthetic path, not a notebook\n");
   const marker = (name: string) => join(fixture.dir, name);
@@ -80,6 +99,7 @@ posixTest("disposal closes streams and owned server and pair children, leaving a
   const fixture = fixtureFor("wrapped");
   const other = fixtureFor("registered");
   const file = join(fixture.dir, "fixture.py");
+  writeFileSync(file, "# synthetic path, not a notebook\n");
   const [url, otherUrl] = await Promise.all([fixture.start(file), other.start(other.dir)]);
   const { pid } = JSON.parse(readFileSync(join(fixture.dir, "server"), "utf8")) as { pid: number };
   await fixture.openBrowserSse(file, "browser");
