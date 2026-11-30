@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.11.0
 
 - Pi observers use their own consumer identities so they do not replace the browser's connection. Observation refuses duplicate or unverifiable kernels rather than risking the editor or following the wrong kernel.
 - `/marimo diagnose [notebook]` reports read-only connection and observed cell diagnostics without running Python; it cannot determine whether the browser painted a chart.
