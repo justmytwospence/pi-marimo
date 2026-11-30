@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.2
 
 - Pi targets the followed marimo kernel for notebook edits and runs, whether a browser is attached or not. An initial browser-free action waits for that kernel to be ready. Source updates do not implicitly rerun unrelated cells.
 
