@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.0
 
 - The dock follows the agent between notebooks; `J` pins a notebook or resumes following, independently of cell following. Reading positions are retained when switching.
 
