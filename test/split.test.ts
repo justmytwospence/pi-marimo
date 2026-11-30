@@ -48,8 +48,8 @@ function setup(opts: { fullscreen?: boolean; active?: () => string | undefined; 
     },
   };
   const views: any[] = [];
-  const split = new NotebookSplit(pi, (_t, _th, key) => {
-    const v = { render: () => ["NB"], invalidate() {}, handleInput: vi.fn(), handleMouse: vi.fn(() => undefined), dispose: vi.fn(), snapshot: () => ({ cursor: `at-${key}` }), notebook: key, made: [_t, _th, key] as unknown[] };
+  const split = new NotebookSplit(pi, (_t, _th, key, host, _close, state) => {
+    const v = { render: () => ["NB"], invalidate() {}, handleInput: vi.fn(), handleMouse: vi.fn(() => undefined), dispose: vi.fn(), remember: vi.fn(), snapshot: () => ({ cursor: `at-${key}` }), notebook: key, made: [_t, _th, key] as unknown[], host, state, priorRemembered: views.at(-1)?.remember.mock.calls.length ?? 0 };
     views.push(v);
     return v as never;
   }, { active: opts.active, busy: opts.busy, toggleKeys: ["ctrl+'"] });
@@ -59,6 +59,26 @@ function setup(opts: { fullscreen?: boolean; active?: () => string | undefined; 
 }
 
 describe("NotebookSplit", () => {
+  it("remembers before replacement, passes only transfer state, and exposes dialog locks", () => {
+    const s = setup();
+    s.split.open(s.ctx, "a", { focus: false });
+    const a = s.views[0];
+    expect(a.host.locked()).toBe(false);
+    s.fire("ui_prompt_start", { kind: "confirm" });
+    expect(a.host.locked()).toBe(true);
+    s.fire("ui_prompt_end");
+    s.pi.events.emit("herdr:blocked", { active: true });
+    expect(a.host.locked()).toBe(true);
+    s.pi.events.emit("herdr:blocked", { active: false });
+    expect(a.host.locked()).toBe(false);
+    s.split.open(s.ctx, "b", { focus: false });
+    expect(s.views[1].priorRemembered).toBe(1);
+    expect(s.views[1].state).toBeUndefined();
+    const state = { cursor: "transfer" } as any;
+    s.split.open(s.ctx, "a", { focus: false, state });
+    expect(s.views[2].state).toBe(state);
+    s.split.shutdown();
+  });
   it("inline ownership leaves native Vim keys alone; only focus/toggle are host keys", async () => {
     const s = setup();
     s.split.open(s.ctx, "k", { focus: true });
@@ -497,7 +517,7 @@ describe("NotebookSplit", () => {
     expect(s.input(CTRL_QUOTE)).toEqual({ consume: true });
     expect(s.split.isOpen).toBe(false);
     s.input(CTRL_QUOTE);
-    expect(make.mock.calls.at(-1)?.[5]).toEqual({ cursor: "at-k" });
+    expect(make.mock.calls.at(-1)?.[5]).toBeUndefined();
     s.split.close();
     s.pi.events.emit("pi-plugins.side-panel.v1", { id: "pi-sidebar", open: true });
     expect(s.input(CTRL_QUOTE)).toBeUndefined();

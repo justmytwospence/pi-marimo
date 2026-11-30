@@ -419,7 +419,7 @@ test("modes, including the single-notebook form saved by older versions", () => 
 });
 
 describe("which notebook a tool call works in", async () => {
-  const { pairTargets } = await import("../src/core/touch.js");
+  const { pairTargets, pairDispatchTargets } = await import("../src/core/touch.js");
 
   test("marimo-pair calls, as bash commands and as JSON tool input", () => {
     const bash = `cd /w && S=.agents/skills/marimo-pair/scripts; bash $S/execute-code.sh --url http://localhost:2730 - <<'PY' 2>&1 | tail -3
@@ -433,6 +433,28 @@ PY`;
     ]);
     expect(pairTargets(`marimo pair execute --url $URL --file="$F" -c 'x'`)).toEqual([{ unresolved: true }]);
     expect(pairTargets("ls -la")).toEqual([]);
+  });
+
+  test("dispatches parse command positions, quoted words, wrappers and chains", () => {
+    const command = `X=1 '/opt/my tools/marimo' pair execute --url 'http://host:1' --file 'a notebook.py' --code 'print("execute-code.sh --file b.py")'; echo 'execute-code.sh --file ignored' # example
+uv run -- marimo pair execute --session=s1 && sh -- '/some path/execute-code.sh' --url=http://host:2 || bash execute-code.sh --file c.py | /bin/execute-code.sh --file d.py`;
+    expect(pairDispatchTargets(command)).toEqual([
+      { url: "http://host:1", file: "a notebook.py" }, { session: "s1" },
+      { url: "http://host:2" }, { file: "c.py" }, { file: "d.py" },
+    ]);
+    expect(pairDispatchTargets(`execute-code.sh --code '--file b.py' --file a.py -- --session nope`)).toEqual([{ file: "a.py" }]);
+    expect(pairDispatchTargets(`execute-code.sh --url '$URL' --file '\`whoami\`'`)).toEqual([{ unresolved: true }]);
+    expect(pairDispatchTargets(`echo execute-code.sh --file b.py\n# marimo pair execute --file x\npython -c 'execute-code.sh --file x'\nbash -c 'execute-code.sh --file x'`)).toEqual([]);
+    expect(pairDispatchTargets(`uv run execute-code.sh --file x; $S/execute-code.sh --file x`)).toEqual([]);
+  });
+
+  test.each([
+    "execute-code.sh > out", "execute-code.sh < in", "execute-code.sh <<EOF\nx\nEOF",
+    "execute-code.sh (x)", "execute-code.sh { x; }", "execute-code.sh `id`",
+    "execute-code.sh $(id)", "execute-code.sh & echo ok", "execute-code.sh 'unterminated",
+    'execute-code.sh "unterminated', "execute-code.sh trailing\\",
+  ])("unsupported shell syntax rejects the whole command: %s", (suffix) => {
+    expect(pairDispatchTargets(`execute-code.sh --file a.py; ${suffix}`)).toEqual([]);
   });
 });
 

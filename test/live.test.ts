@@ -53,3 +53,17 @@ test("frames are double-buffered: each new one is uploaded to the hidden image, 
   expect(transmission("x".repeat(9000), 7).match(/\x1b_G/gu)).toHaveLength(3);
   live.dispose();
 });
+
+test("release clears chart capture even after the output disappears", async () => {
+  const live = new LiveCharts(() => {}, () => ({ stop() {} }) as any, async () => ({ pointer() {}, close() {} }), () => {});
+  const output: any = {};
+  live.state(output, "{}", g);
+  await Promise.resolve();
+  live.rects = [{ top: 0, left: 0, geometry: g, output }];
+  live.mouse({ type: "press", x: 1, y: 1, button: "left" } as any);
+  expect(live.dragging).toBe(true);
+  live.beginFrame(); live.endFrame();
+  live.mouse({ type: "release", x: 1, y: 1, button: "left" } as any);
+  expect(live.dragging).toBe(false);
+  live.dispose();
+});

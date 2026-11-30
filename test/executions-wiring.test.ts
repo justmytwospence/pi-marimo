@@ -427,10 +427,15 @@ test("busy document/native requests reject before acquisition and watch reuses n
   x.followed[0]!.notebook.cells.set("fit", { id: "fit", status: "queued" } as any);
   await expect(x.manager.execute({ code: "inspection" })).rejects.toThrow("Kernel is busy; use marimo_watch");
   expect(x.acquireTarget).not.toHaveBeenCalled();
+  expect(x.engage).not.toHaveBeenCalled();
   x.followed[0]!.notebook.cells.clear();
   const r = record(await x.manager.execute({ code: "long", yield_ms: 0 }));
+  expect(x.engage).toHaveBeenCalledOnce();
   await expect(x.manager.execute({ code: "inspection" })).rejects.toThrow("Kernel is busy");
   expect(record(await x.manager.watch()).id).toBe(r.id);
+  x.manager.status(r.id);
+  x.children[0]!.finish(); await tick();
+  expect(x.engage).toHaveBeenCalledOnce();
   expect(x.acquireTarget).toHaveBeenCalledOnce();
 });
 
@@ -441,6 +446,7 @@ test("selection requires engagement without selectors and full-path/url disambig
   x.followed[0]!.engaged = true;
   x.followed.push(notebook("/w/nested/fit.py")); x.manager.update(x.followed);
   await expect(x.manager.execute({ code: "x" })).rejects.toThrow("Ambiguous");
+  expect(x.engage).not.toHaveBeenCalled();
   // Exact full path wins, rather than a suffix or busiest-notebook heuristic.
   const first = record(await x.manager.execute({ notebook: "/w/fit.py", code: "x", yield_ms: 0 }));
   expect(first.target.path).toBe("/w/fit.py");

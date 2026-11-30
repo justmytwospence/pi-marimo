@@ -97,6 +97,7 @@ export const COMMANDS: readonly Command[] = [
   command("dock", [...N, ...V, ...P, ...C], ["|"], "Dock/Mouse", "dock / fullscreen"),
   command("notebook-previous", [...N, ...V], ["{"], "Dock/Mouse", "previous notebook"),
   command("notebook-next", [...N, ...V], ["}"], "Dock/Mouse", "next notebook"),
+  command("notebook-follow", [...N, ...V], ["J"], "Dock/Mouse", "follow agent notebooks / pin", "Toggle following the agent between notebooks; independent of f within a notebook"),
   command("leave", N, ["escape", "ctrl+c", "q", "h", "left"], "Dock/Mouse", "back to Pi", "Escape focuses docked chat; q closes a docked notebook"),
   command("browser", N, ["o"], "Dock/Mouse", "open browser"),
   command("stop", N, ["S"], "Dock/Mouse", "stop server", "Press twice to stop the notebook server"),

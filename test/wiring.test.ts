@@ -3,6 +3,9 @@
 // when a waking pi-bg job drives the run (and coming back when that job is stopped), the busy
 // notebook reported as outside work, and pi-bg's tasks annotated with the kernel state.
 import { readFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import type { ChildProcess } from "node:child_process";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { Cancellable, Io, StreamEnd } from "../src/core/io.js";
@@ -42,6 +45,12 @@ vi.mock("../src/core/node-io.js", () => ({
     },
   }),
 }));
+
+const executionBoundary = vi.hoisted(() => ({ host: undefined as import("../src/core/execution.js").ExecutionHost | undefined }));
+vi.mock("../src/core/execution.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../src/core/execution.js")>();
+  return { ...actual, ownExecutions: () => executionBoundary.host ?? actual.ownExecutions() };
+});
 
 const { default: piMarimo } = await import("../src/index.js");
 const { HeadlessSessions, ownHeadlessSessions } = await import("../src/core/headless.js");
@@ -197,7 +206,7 @@ async function until(cond: () => boolean, ms = 3_000): Promise<void> {
   }
 }
 
-function setup(branch: unknown[] = [], mode = "tui") {
+function setup(branch: unknown[] = [], mode = "tui", fullscreen = false) {
   const handlers = new Map<string, Array<(e: unknown, c: unknown) => unknown>>();
   const listeners = new Map<string, Array<(d: unknown) => void>>();
   const sent: Array<[string, any]> = [];
@@ -227,10 +236,22 @@ function setup(branch: unknown[] = [], mode = "tui") {
   };
   const widgets = new Map<string, any>();
   const customs: any[] = [];
+  const leaf = () => ({ render: () => [], invalidate() {} });
+  const tui: any = {
+    layoutRoot: leaf(), focused: leaf(), requestRender() {},
+    setLayoutRoot(root: unknown) { this.layoutRoot = root; },
+    setFocus(component: unknown) { this.focused = component; },
+    getFocusedComponent() { return this.focused; },
+    handleMouseEvent() {}, terminal: { rows: 40, write() {} },
+  };
+  const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
   const ui = {
     setStatus: (key: string, text: string | undefined) => void statuses.set(key, text),
     notify: (message: string, type?: string) => void notes.push([message, type]),
-    setWidget: (key: string, w: unknown) => void (w ? widgets.set(key, w) : widgets.delete(key)),
+    setWidget: (key: string, w: unknown) => {
+      if (w) widgets.set(key, w); else widgets.delete(key);
+      if (fullscreen && typeof w === "function") w(tui, theme);
+    },
     onTerminalInput: () => () => undefined,
     getEditorText: () => "",
     custom: (factory: any, options: unknown) => {
@@ -239,7 +260,7 @@ function setup(branch: unknown[] = [], mode = "tui") {
       return Promise.resolve();
     },
   };
-  const ctx = { cwd: CWD, mode, isIdle: () => true, ui, sessionManager: { getSessionId: () => "wiring-session", getBranch, getLeafId: () => getBranch().at(-1)?.id ?? null } };
+  const ctx = { cwd: CWD, mode, hasUI: fullscreen, isIdle: () => true, ui, sessionManager: { getSessionId: () => "wiring-session", getBranch, getLeafId: () => getBranch().at(-1)?.id ?? null } };
   piMarimo(pi as never);
   const fire = async (name: string, event: unknown = {}) => {
     for (const h of handlers.get(name) ?? []) await h(event, ctx);
@@ -259,7 +280,7 @@ function setup(branch: unknown[] = [], mode = "tui") {
   };
   /** Runs `/name args` as pi would. */
   const command = (name: string, args: string) => commands.get(name)!.handler(args, ctx);
-  return { pi, prompt, fire, sent, of, widgets, customs, pillText, ui, entries, statuses, handlers, command, notes, tools, messageRenderers };
+  return { pi, prompt, fire, sent, of, widgets, customs, pillText, ui, tui, ctx, entries, statuses, handlers, command, notes, tools, messageRenderers };
 }
 
 const pair = `bash .agents/skills/marimo-pair/scripts/execute-code.sh --url ${SERVER} --file nb.py - <<'PY'\nfit()\nPY`;
@@ -644,6 +665,175 @@ test.each([[["bash", "marimo_execute"], true], [["bash"], false]] as const)("a b
       expect(await toolCall!({ toolCallId: "b2", toolName: "bash", input: { command: other } }, undefined)).toBeUndefined();
     } finally { view?.dispose(); await x.fire("session_shutdown"); }
   }
+});
+
+test("agent target signals only actual clear legacy dispatches and isolates listeners", async () => {
+  const x = setup();
+  let view: any;
+  try {
+    const nb = await followedNotebook(x); view = nb.view;
+    const a = view.actions;
+    expect(a.followNotebooks).toBe("docked");
+    expect(a.notebookStates).toBeInstanceOf(Map);
+    expect(a.agentTarget()).toBeUndefined();
+    const seen: number[] = [];
+    const off = a.onAgentTarget(() => seen.push(a.agentTarget().seq));
+    a.onAgentTarget(() => { throw new Error("view failure"); });
+    await x.fire("tool_call", { toolName: "codemode", input: { command: pair } });
+    await x.fire("tool_call", { toolName: "other", input: { command: pair } });
+    await x.fire("tool_call", { toolName: "bash", input: { command: "execute-code.sh --url $SERVER" } });
+    expect(a.agentTarget()).toBeUndefined();
+    const flatPair = `execute-code.sh --url ${SERVER} --file /w/nb.py --code 'print(1)'`;
+    await x.fire("tool_call", { toolName: "bg_run", input: { command: flatPair } });
+    expect(a.agentTarget()).toEqual({ seq: 1, key: expect.any(String) });
+    await x.fire("tool_call", { toolName: "bash", input: { command: flatPair } });
+    expect(a.agentTarget().seq).toBe(2);
+    expect(seen).toEqual([1, 2]);
+    off();
+    (x.pi as any).getActiveTools = () => ["bash", "marimo_execute"];
+    await x.fire("tool_call", { toolName: "bash", input: { command: pair } });
+    expect(a.agentTarget().seq).toBe(2);
+    a.notebookStates.set("example", {});
+    await x.fire("session_shutdown");
+    expect(a.agentTarget()).toBeUndefined();
+    expect(a.notebookStates.size).toBe(0);
+  } finally { view?.dispose(); await x.fire("session_shutdown"); }
+});
+
+test("native dispatch publishes at acceptance, not selection, observation or completion", async () => {
+  class Child extends EventEmitter {
+    pid = 123;
+    stdin = new PassThrough(); stdout = new PassThrough(); stderr = new PassThrough();
+    kill = vi.fn(() => true);
+    finish() { this.emit("close", 0, null); }
+  }
+  const children: Child[] = [];
+  const host = new ExecutionHost({
+    spawn: (_command, args) => {
+      const child = new Child();
+      if (args.includes("--help")) queueMicrotask(() => { child.stdout.write("--url --session --code-file --stream"); child.finish(); });
+      else children.push(child);
+      return child as unknown as ChildProcess;
+    },
+    observerFactory: () => ({ start() {}, stop() {}, snapshot: () => ({ connection: "connected" as const }) }),
+  });
+  executionBoundary.host = host;
+  const x = setup();
+  let view: any;
+  const tool = (name: string, params: object) => x.tools.get(name).execute("call", params, undefined, undefined, x.ctx);
+  try {
+    const nb = await followedNotebook(x); view = nb.view;
+    const a = view.actions;
+    // Existing engagement bookkeeping is distinct from a dispatch signal.
+    await x.fire("tool_call", { input: { command: pair } });
+    await x.fire("before_agent_start");
+    const { notebookKey } = await import("../src/ui/identity.js");
+    const seen: unknown[] = [];
+    a.onAgentTarget(() => seen.push(a.agentTarget()));
+    a.onAgentTarget(() => { throw new Error("broken view"); });
+    await expect(tool("marimo_execute", { notebook: "missing.py", code: "1", yield_ms: 0 })).rejects.toThrow();
+    // A running document cell rejects dispatch before the host accepts it.
+    server.feeds.at(-1)!(untilRunning);
+    await expect(tool("marimo_execute", { notebook: "nb.py", code: "1", yield_ms: 0 })).rejects.toThrow(/busy/u);
+    expect(a.agentTarget()).toBeUndefined();
+    server.feeds.at(-1)!(rest);
+    await tool("marimo_watch", { notebook: "nb.py" });
+    await tool("marimo_execution", { action: "status" });
+    expect(a.agentTarget()).toBeUndefined();
+    const first = await tool("marimo_execute", { notebook: "nb.py", code: "print(1)", yield_ms: 0 });
+    expect(first.details.state).toBe("running");
+    expect(a.agentTarget()).toEqual({ seq: 1, key: notebookKey(nb.f) });
+    await until(() => children.length === 1);
+    children[0]!.finish();
+    await until(() => host.get(first.details.owner, first.details.id).state === "succeeded");
+    await tool("marimo_execution", { action: "status" });
+    expect(a.agentTarget().seq).toBe(1);
+    await tool("marimo_execute", { notebook: "nb.py", code: "print(2)", yield_ms: 0 });
+    expect(a.agentTarget()).toEqual({ seq: 2, key: notebookKey(nb.f) });
+    expect(seen).toEqual([{ seq: 1, key: notebookKey(nb.f) }, { seq: 2, key: notebookKey(nb.f) }]);
+  } finally {
+    view?.dispose(); await x.fire("session_shutdown"); host.dispose(); executionBoundary.host = undefined;
+  }
+});
+
+test("dock and fullscreen factories share the target signal and notebook memory", async () => {
+  const x = setup([], "tui", true);
+  let view: any;
+  try {
+    const nb = await followedNotebook(x); view = nb.view;
+    await x.fire("tool_call", { input: { command: pair } });
+    const claim = vi.fn();
+    x.pi.events.emit("pi-plugins.side-panel-toggle.v1", { claim });
+    const dock = x.tui.layoutRoot.panel?.view;
+    expect(dock).toBeDefined();
+    const full = view.actions, side = dock.actions;
+    expect(side.agentTarget()).toEqual(full.agentTarget());
+    expect(side.notebookStates).toBe(full.notebookStates);
+    const fullSeen = vi.fn(), dockSeen = vi.fn();
+    const offFull = full.onAgentTarget(fullSeen), offDock = side.onAgentTarget(dockSeen);
+    await x.fire("tool_call", { toolName: "bg_run", input: { command: `execute-code.sh --url ${SERVER} --file nb.py --code '1'` } });
+    expect(side.agentTarget()).toEqual(full.agentTarget());
+    expect(fullSeen).toHaveBeenCalledOnce(); expect(dockSeen).toHaveBeenCalledOnce();
+    full.notebookStates.set("shared", { cursor: "example" });
+    expect(side.notebookStates.get("shared")).toEqual({ cursor: "example" });
+    offFull();
+    await x.fire("tool_call", { toolName: "bg_run", input: { command: `execute-code.sh --url ${SERVER} --file nb.py --code '2'` } });
+    expect(fullSeen).toHaveBeenCalledOnce(); expect(dockSeen).toHaveBeenCalledTimes(2);
+    expect(side.agentTarget()).toEqual(full.agentTarget());
+    offDock();
+  } finally { view?.dispose(); await x.fire("session_shutdown"); }
+});
+
+test("invalid notebook follow config falls back when view options are built", async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "pi-marimo-follow-"));
+  mkdirSync(join(dir, "agent"));
+  writeFileSync(join(dir, "agent", "marimo.json"), JSON.stringify({ view: { followNotebooks: "invalid" } }));
+  const agent = process.env.PI_CODING_AGENT_DIR, xdg = process.env.XDG_CONFIG_HOME;
+  process.env.PI_CODING_AGENT_DIR = join(dir, "agent");
+  process.env.XDG_CONFIG_HOME = join(dir, "xdg");
+  const x = setup();
+  let view: any;
+  try {
+    const nb = await followedNotebook(x); view = nb.view;
+    expect(view.actions.followNotebooks).toBe("docked");
+  } finally {
+    view?.dispose(); await x.fire("session_shutdown");
+    if (agent === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = agent;
+    if (xdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = xdg;
+  }
+});
+
+test("legacy batches select their last clear target without promoting ambiguous calls", async () => {
+  server.sessions = { s1: { path: "/w/nb.py" }, s2: { path: "/w/other.py" } };
+  const x = setup();
+  let view: any;
+  try {
+    await x.fire("session_start");
+    await until(() => server.feeds.length === 2);
+    for (const feed of server.feeds) feed(untilRunning + rest);
+    const section = x.of("activity:section")[0]?.section;
+    await section.open(section.entries(Date.now())[0].key, x.ui);
+    view = x.customs.at(-1).view;
+    const a = view.actions;
+    await x.fire("tool_call", { toolName: "bg_run", input: { command: `execute-code.sh --url ${SERVER}` } });
+    expect(a.agentTarget()).toBeUndefined();
+    const command = `execute-code.sh --url ${SERVER} --file nb.py; execute-code.sh --url ${SERVER}; execute-code.sh --url ${SERVER} --file other.py; execute-code.sh --url $SERVER`;
+    await x.fire("tool_call", { toolName: "bg_run", input: { command } });
+    const other = a.followed().find((f: any) => f.attachment.path === "/w/other.py");
+    const { notebookKey } = await import("../src/ui/identity.js");
+    expect(a.agentTarget()).toEqual({ seq: 1, key: notebookKey(other) });
+    const aCommand = `execute-code.sh --url ${SERVER} --file nb.py --code 'print("execute-code.sh --url ${SERVER} --file other.py")'`;
+    await x.fire("tool_call", { toolName: "bg_run", input: { command: aCommand } });
+    const nb = a.followed().find((f: any) => f.attachment.path === "/w/nb.py");
+    expect(a.agentTarget()).toEqual({ seq: 2, key: notebookKey(nb) });
+    for (const example of [`echo 'execute-code.sh --url ${SERVER} --file other.py'`, `# execute-code.sh --url ${SERVER} --file other.py`, `execute-code.sh --url ${SERVER} --file other.py > out`]) {
+      await x.fire("tool_call", { toolName: "bg_run", input: { command: example } });
+      expect(a.agentTarget().seq).toBe(2);
+    }
+  } finally { view?.dispose(); await x.fire("session_shutdown"); }
 });
 
 test("a bash pair call's result loses the scratch Lens html", async () => {

@@ -88,6 +88,7 @@ With the notebook focused, `ctrl+p` opens a compact floating command palette wit
 | `o` | open the notebook in the browser |
 | `S` | twice: stop the marimo server |
 | `}` / `{` | next or previous notebook |
+| `J` | follow the agent between notebooks, or pin this notebook |
 | `\|` | docked or full screen |
 | `ctrl+]` | docked: switch focus between chat and notebook |
 | `ctrl+'` | dock the notebook this session uses, or close the docked one |
@@ -100,6 +101,12 @@ With the notebook focused, `ctrl+p` opens a compact floating command palette wit
 `F` jumps to the current notebook's running document cell, clearing a retained filter and opening its hiding section folds without unfolding unrelated sections. It stays on that cell when execution moves elsewhere; lowercase `f` resumes continuous follow. Queued or last-run cells are not jump targets. Background scratchpad Python has no document cell to jump to, so `F` explains that instead of moving the selection.
 
 Moving around stops following, and the header shows `not following · f` while a run goes on. Following resumes on its own when the agent starts a turn or runs cells during one, as long as you have not pressed a key in the view for five seconds and no editor, prompt or widget has the keys. `view.follow: "always"` also resumes it for runs you start elsewhere, such as in the browser; `"manual"` leaves it to `f`.
+
+## Between notebooks
+
+When the agent explicitly works in another connected notebook, the dock follows it without taking focus. Full screen stays on its selected notebook by default. `J` pins the current notebook or resumes following and catches up to the agent's latest connected target; this is independent of `f`, which follows running cells within the current notebook. `view.followNotebooks` changes the starting behavior. An explicit `J` choice survives switching between docked and full-screen views.
+
+The view does not jump while you are interacting with it, within five seconds of a key or mouse action, or while an editor, prompt, widget, chart or dialog owns the interaction. Targets reached during that protection are not replayed later; a subsequent agent action can move the view, or `J` can catch up. Browser activity and background completions do not trigger switching. Each notebook keeps its reading position, filters and folds when you return.
 
 The mouse works too: the wheel scrolls the pane under it, a click selects a cell or part, and a double click acts on it. Help starts in the current mode, with aligned keys and actions and a category rail when there is room. `j`/`k` and ↑/↓ scroll one row when a category overflows; when it fits they select the adjacent category (stopping at the ends). PgUp/PgDn, `g`/`G` and the wheel scroll; `/` searches keys, actions and descriptions across categories; Tab/Shift+Tab wraps through categories; Esc clears search then closes, and `?` or F1 closes when not typing. The footer prioritizes the contextual action, `? help`, nondefault visibility (`! errors`/`! warnings`/`! hidden`, `\ output off`), then `O cell`/`O section` and position. With room left, it adds `! diagnostics`, `\ output` and `# lines` (`# lines on` when enabled). Hints are always whole; a longer hint that does not fit can yield to a shorter one. Editor, widget, prompt and help footers keep their own context-specific controls.
 

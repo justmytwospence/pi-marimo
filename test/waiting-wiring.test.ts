@@ -170,6 +170,8 @@ test("in the TUI the footer lines give way to rows under the prompt: waiting ser
 });
 
 test("a marimo-pair call at a server whose notebook is open nowhere opens it first, without a browser", async () => {
+  const { MarimoWatcher } = await import("../src/core/watcher.js");
+  const resolved = vi.spyOn(MarimoWatcher.prototype, "resolvedTargets");
   setCapabilityOverrides({ hyperlinks: false });
   const sockets: Array<{ url: string }> = [];
   class FakeSocket {
@@ -195,9 +197,11 @@ test("a marimo-pair call at a server whose notebook is open nowhere opens it fir
   const first = x.fire("tool_call", { toolCallId: "t1", toolName: "bg_run", input: { command: pair } }).then(() => { completed = true; });
   await until(() => host.feeds.length > 0);
   expect(completed).toBe(false);
+  expect(resolved).not.toHaveBeenCalled();
   host.feeds.at(-1)!(readFileSync(new URL("./fixtures/kiosk-run.sse", import.meta.url), "utf8"));
   await first;
   expect(completed).toBe(true);
+  expect(resolved).toHaveReturnedWith([expect.objectContaining({ connection: "connected", attachment: expect.objectContaining({ path: "/w/1_second.py" }) })]);
   // Only the server the call names was opened, through the page's own WebSocket address.
   expect(sockets).toHaveLength(1);
   const url = new URL(sockets[0]!.url);
@@ -212,6 +216,7 @@ test("a marimo-pair call at a server whose notebook is open nowhere opens it fir
   expect(sockets).toHaveLength(1);
   expect(host.spawned).toEqual([]);
   await x.fire("session_shutdown");
+  resolved.mockRestore();
   vi.unstubAllGlobals();
 });
 
@@ -220,6 +225,7 @@ test("a failed or timed-out first attachment blocks the action instead of dispat
   const { MarimoWatcher } = await import("../src/core/watcher.js");
   const attach = vi.spyOn(HeadlessSessions.prototype, "attach").mockRejectedValueOnce(new Error("socket failed")).mockResolvedValue("s_exact");
   const ready = vi.spyOn(MarimoWatcher.prototype, "waitForReady").mockResolvedValue(false);
+  const resolved = vi.spyOn(MarimoWatcher.prototype, "resolvedTargets");
   const x = setup();
   try {
     await x.fire("session_start");
@@ -228,7 +234,27 @@ test("a failed or timed-out first attachment blocks the action instead of dispat
     expect(await x.fire("tool_call", event)).toMatchObject({ block: true, reason: expect.stringContaining("socket failed") });
     expect(await x.fire("tool_call", event)).toMatchObject({ block: true, reason: expect.stringContaining("no action was sent") });
     expect(ready).toHaveBeenCalledExactlyOnceWith({ url: "http://127.0.0.1:2719", path: "/w/1_second.py", sessionId: "s_exact" }, 3000);
-  } finally { await x.fire("session_shutdown"); attach.mockRestore(); ready.mockRestore(); }
+    expect(resolved).not.toHaveBeenCalled();
+  } finally { await x.fire("session_shutdown"); attach.mockRestore(); ready.mockRestore(); resolved.mockRestore(); }
+});
+
+test("a replaced watcher cannot receive a legacy target after attachment waits", async () => {
+  const { HeadlessSessions } = await import("../src/core/headless.js");
+  const { MarimoWatcher } = await import("../src/core/watcher.js");
+  let release!: (id: string) => void;
+  const attach = vi.spyOn(HeadlessSessions.prototype, "attach").mockImplementation(() => new Promise(r => { release = r; }));
+  const resolved = vi.spyOn(MarimoWatcher.prototype, "resolvedTargets");
+  const x = setup();
+  try {
+    await x.fire("session_start");
+    await until(() => x.live().length === 2);
+    const pending = x.fire("tool_call", { toolName: "bg_run", input: { command: "execute-code.sh --url http://127.0.0.1:2719 --file /w/1_second.py" } });
+    await until(() => !!release);
+    await x.fire("session_start");
+    release("s_old");
+    expect(await pending).toMatchObject({ block: true });
+    expect(resolved).not.toHaveBeenCalled();
+  } finally { await x.fire("session_shutdown"); attach.mockRestore(); resolved.mockRestore(); }
 });
 
 test("Enter on a `not open` row opens the notebook here and shows its view; if it cannot, the browser opens instead", async () => {

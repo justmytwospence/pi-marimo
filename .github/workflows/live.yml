@@ -13,7 +13,7 @@ jobs:
           - name: release
             spec: 'marimo==0.25.2'
             lens: 'marimo-lens==0.2.3'
-            tests: test/e2e.test.ts test/e2e-actions.test.ts test/e2e-host.test.ts
+            tests: test/e2e.test.ts test/e2e-actions.test.ts test/e2e-follow.test.ts test/e2e-host.test.ts
             host: '0'
           # The source install has no built frontend assets; only exercise the host path.
           - name: host

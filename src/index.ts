@@ -37,7 +37,7 @@ import { registerExecutionMessageRenderers } from "./ui/execution-render.ts";
 import { EditCellService, pythonJson, type EditorSession, type SaveReceipt, type ScratchExecute } from "./core/edit-cell.ts";
 import { PackageClient } from "./core/packages.ts";
 import { InlineEditorManager } from "./ui/inline-editor.ts";
-import { pairTargets, sameServer } from "./core/touch.ts";
+import { pairDispatchTargets, pairTargets, sameServer } from "./core/touch.ts";
 import { MarimoWatcher, type Mode, type Waiting, parseMode } from "./core/watcher.ts";
 import { PairInbox } from "./core/pair-inbox.ts";
 import { HerdrHold } from "./herdr.ts";
@@ -113,6 +113,8 @@ export const DEFAULT_CONFIG = {
     chain: { order: "file", follow: "manual" },
     /** When the view resumes following the running cell after you move away: "agent" (its turns and runs), "always" (any run) or "manual" (only f). */
     follow: "agent",
+    /** Follow explicit agent notebook targets in the dock, everywhere, or only manually. */
+    followNotebooks: "docked",
     /** Nerd Font icons and symbols some fonts lack; false uses plain labels and common glyphs. */
     icons: true,
   },
@@ -313,6 +315,19 @@ export default function piMarimo(pi: ExtensionAPI): void {
   /** Prompts sent so far, and the prompt in which this session's agent last worked in each notebook (by path). */
   let prompts = 0;
   const touchedAt = new Map<string, number>();
+  let agentTarget: { seq: number; key: string } | undefined;
+  let targetSeq = 0;
+  const targetListeners = new Set<() => void>();
+  const viewStates = new Map<string, ViewState>();
+  const publishAgentTarget = (f: Followed): void => {
+    if (f.connection !== "connected" || !f.notebook.ready) return;
+    agentTarget = { seq: ++targetSeq, key: notebookKey(f) };
+    for (const listener of [...targetListeners]) {
+      try { listener(); } catch { /* A view must not fail an accepted dispatch. */ }
+    }
+    tuiRef?.requestRender();
+    schedule();
+  };
   let lastLensStatus: string | undefined;
   // Lens selections (path + selection id) already seen, so only new ones are offered as a next prompt.
   const lensSeen = new Set<string>();
@@ -372,6 +387,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
       watcher.touch([{ url: f.attachment.url, file: f.attachment.path, session: f.attachment.sessionId }]);
       if (watcher.engaged().length !== before) pi.appendEntry(ENTRY, { engaged: watcher.engaged() });
       touchedAt.set(f.attachment.path, prompts);
+      publishAgentTarget(f);
     },
     onChange: () => schedule(),
     agentBusy: () => ctxRef?.isIdle() === false,
@@ -606,6 +622,10 @@ export default function piMarimo(pi: ExtensionAPI): void {
       chainOrder: config.view.chain.order === "run" ? "run" : "file",
       chainFollow: config.view.chain.follow === "wave" ? "wave" : "manual",
       autoFollow: config.view.follow === "always" || config.view.follow === "manual" ? config.view.follow : "agent",
+      followNotebooks: config.view.followNotebooks === "always" || config.view.followNotebooks === "manual" ? config.view.followNotebooks : "docked",
+      agentTarget: () => agentTarget,
+      onAgentTarget: (listener) => { targetListeners.add(listener); return () => { targetListeners.delete(listener); }; },
+      notebookStates: viewStates,
       keybindings: keys,
       ...(suite ? { editorFactory: suite.factory } : {}),
       // Docking waits for the overlay to close, or Pi's focus restore takes focus back from the docked view.
@@ -891,6 +911,9 @@ export default function piMarimo(pi: ExtensionAPI): void {
   };
 
   pi.on("session_start", async (_event, ctx) => {
+    agentTarget = undefined;
+    targetSeq = 0;
+    viewStates.clear();
     ctxRef = ctx;
     herdr = ctx.mode === "tui" ? new HerdrHold(pi.events) : undefined;
     disposeEditServices();
@@ -936,6 +959,10 @@ export default function piMarimo(pi: ExtensionAPI): void {
     inspectOff = undefined;
     disposeCharts();
     split.shutdown();
+    targetListeners.clear();
+    viewStates.clear();
+    agentTarget = undefined;
+    targetSeq = 0;
     wasBusy = new Set();
     Painter.for(tuiRef)?.retire();
     // The browsers end with the session: a reload would otherwise leave them running with no owner.
@@ -998,6 +1025,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
   pi.on("tool_call", async (event) => {
     const targets = pairTargets(JSON.stringify(event.input ?? {}));
     if (!targets.length || !watcher) return undefined;
+    const owner = watcher;
     // A marimo-pair call at a server whose notebook is open in no browser: open it here first (no browser needed).
     const unopened = waitingFor(targets);
     if (unopened.length) {
@@ -1005,7 +1033,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
       const failure = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
       if (failure) return { block: true, reason: `marimo: ${failure.reason instanceof Error ? failure.reason.message : String(failure.reason)}` };
     }
-    if (!watcher) return undefined;
+    if (watcher !== owner) return undefined;
     const before = watcher.engaged().length;
     watcher.touch(targets);
     if (watcher.engaged().length !== before) pi.appendEntry(ENTRY, { engaged: watcher.engaged() });
@@ -1023,6 +1051,12 @@ export default function piMarimo(pi: ExtensionAPI): void {
       pairHinted = true;
       const names = [...new Set(files.map((p) => basename(p)))].join(", ");
       return { block: true, reason: `${REDIRECT} Call marimo_execute with notebook "${names}" and the same Python as code.` };
+    }
+    const input = event.input as { command?: unknown } | undefined;
+    if ((event.toolName === "bash" || event.toolName === "bg_run") && typeof input?.command === "string") {
+      const resolved = owner.resolvedTargets(pairDispatchTargets(input.command)).filter((f) => f.connection === "connected" && f.notebook.ready);
+      const last = resolved.at(-1);
+      if (last) publishAgentTarget(last);
     }
     return undefined;
   });

@@ -5,7 +5,7 @@
 // fills the view and Enter drills into the detail (Esc comes back). It follows the running cell
 // until you move. Controls are declared in keys.ts and shown by context help.
 // The prompts (ask, Python, a Lens note, a widget's value) dock at the bottom (dock.ts).
-import { type Component, type Focusable, type TUI, type TuiMouseEvent, type TuiMouseEventResult, colorToHex, CURSOR_MARKER, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { type Component, type Focusable, type TUI, type TuiMouseEvent, type TuiMouseEventResult, isKeyRepeat, colorToHex, CURSOR_MARKER, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { basename } from "../core/io.ts";
 import { type ChartRenderer, VegaRenderer as VegaRendererImpl, type VegaRenderer } from "../core/vega.ts";
 import { sharedPlotly } from "../core/plotly.ts";
@@ -83,10 +83,16 @@ const SCRATCH_ROWS = 12;
 let sectionMode: boolean | undefined;
 
 /** What the docked view needs from the split that hosts it. */
-export interface DockedHost { focused(): boolean; focusMain(): void }
+export interface DockedHost { focused(): boolean; focusMain(): void; locked?(): boolean }
+
+export interface AgentNotebookTarget { seq: number; key: string }
+export type NotebookFollowMode = "docked" | "always" | "manual";
 
 /** The view's own state, carried over when it moves between full screen and docked. */
 export interface ViewState {
+  notebookFollowOverride?: boolean;
+  seenNotebookTarget?: number;
+  lastInput?: number;
   cursor?: string;
   follow: boolean;
   scroll: number;
@@ -111,6 +117,7 @@ export interface ViewState {
   varSort?: VariableSort;
   varDetail?: boolean;
   varScroll?: number;
+  varListScroll?: number;
   codeOffsets?: Array<[string, CodeBlockState]>;
   diagramSources?: string[];
   disclosures?: Array<[string, boolean]>;
@@ -129,6 +136,10 @@ export interface ViewState {
 }
 
 export interface ViewActions {
+  agentTarget?(): AgentNotebookTarget | undefined;
+  onAgentTarget?(listener: () => void): () => void;
+  followNotebooks?: NotebookFollowMode;
+  notebookStates?: Map<string, ViewState>;
   packages?(f: Followed): Promise<PackageClient>;
   preferences?: SessionPreferences;
   syntax?: SyntaxHighlighter;
@@ -207,8 +218,8 @@ interface ScratchState {
 }
 
 /** `╭─ Notebook nb.py · ctrl+] focus ──╮` for the docked view: no "back" arrow, it sits beside the chat. */
-function dockedBanner(file: string, width: number, th: FrameTheme, focused: boolean): string {
-  const label = ` Notebook ${file} · ${focused ? "ctrl+] chat" : "ctrl+] focus"} `;
+function dockedBanner(file: string, width: number, th: FrameTheme, focused: boolean, hint = ""): string {
+  const label = ` Notebook ${file} · ${focused ? "ctrl+] chat" : "ctrl+] focus"}${hint} `;
   return frameRow(th.fg("accent", th.bold(truncateToWidth(label.trim(), bodyWidth(width)))), width, th);
 }
 
@@ -218,10 +229,17 @@ const FOLLOW_GRACE_MS = 5000;
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 export class NotebookView implements Component, Focusable {
-  private scroll = 0;
+  private cellListScroll = 0;
+  private varListScroll = 0;
+  private get scroll(): number { return this.mode === "variables" ? this.varListScroll : this.cellListScroll; }
+  private set scroll(value: number) { if (this.mode === "variables") this.varListScroll = value; else this.cellListScroll = value; }
   private follow = true;
   /** When the view last took a key, so following never resumes under your hands. */
   private lastInput = 0;
+  private notebookFollowOverride?: boolean;
+  private seenNotebookTarget?: number;
+  private readonly notebookStates: Map<string, ViewState>;
+  private unsubscribeTarget?: () => void;
   private agentWasBusy = false;
   private cursor: string | undefined;
   /** Cells whose code is flipped from the default (`view.code`). */
@@ -328,6 +346,7 @@ export class NotebookView implements Component, Focusable {
     live?: LiveCharts,
   ) {
     this.preferences = actions.preferences ?? new SessionPreferences();
+    this.notebookStates = actions.notebookStates ?? new Map();
     this.host = {
       actions,
       current: () => this.current(),
@@ -393,7 +412,12 @@ export class NotebookView implements Component, Focusable {
     this.section = sectionMode ?? actions.outputs ?? false;
     this.chainOrder = actions.chainOrder ?? "file";
     if (actions.initial) this.restore(actions.initial);
+    else {
+      this.restoreReading(this.notebookStates.get(this.key));
+      this.seenNotebookTarget = actions.agentTarget?.()?.seq;
+    }
     this.live = live ?? new LiveCharts(() => { if (!this.closed) this.tui.requestRender(); }, undefined, undefined, undefined, () => Painter.for(this.tui), actions.docked ? "base" : "overlay");
+    this.unsubscribeTarget = actions.onAgentTarget?.(() => { this.syncNotebookTarget(); this.tui.requestRender(); });
     if (!actions.docked) Painter.for(this.tui)?.setExclusive(true);
     this.tui.requestRender();
     // Ticks fast while a cell runs (the spinner turns), once a second otherwise.
@@ -416,9 +440,13 @@ export class NotebookView implements Component, Focusable {
   snapshot(): ViewState {
     const lastHelp = this.help ? undefined : this.helpView.lastPage();
     return {
+      ...(this.notebookFollowOverride !== undefined ? { notebookFollowOverride: this.notebookFollowOverride } : {}),
+      ...(this.seenNotebookTarget !== undefined ? { seenNotebookTarget: this.seenNotebookTarget } : {}),
+      lastInput: this.lastInput,
       ...(this.cursor !== undefined ? { cursor: this.cursor } : {}),
       follow: this.follow,
-      scroll: this.scroll,
+      scroll: this.cellListScroll,
+      varListScroll: this.varListScroll,
       detailScroll: this.detailScroll,
       codeOpen: [...this.codeOpen],
       folded: [...this.folded],
@@ -455,7 +483,12 @@ export class NotebookView implements Component, Focusable {
     };
   }
 
+  remember(): void { this.notebookStates.set(this.key, this.snapshot()); }
+
   private restore(s: ViewState): void {
+    this.notebookFollowOverride = s.notebookFollowOverride;
+    this.seenNotebookTarget = s.seenNotebookTarget;
+    this.lastInput = s.lastInput ?? 0;
     if (s.preferences) this.preferences.update(s.preferences);
     this.timing = s.timing ?? false;
     this.messageView = s.message ? new MessageView(s.message) : undefined;
@@ -465,17 +498,8 @@ export class NotebookView implements Component, Focusable {
     this.palette = s.palette ? new Palette(s.palette.mode, s.palette) : undefined;
     this.tables.active = s.table ? { ...s.table } : undefined;
     this.widgets.active = s.widget ? { ...s.widget } : undefined;
-    this.cursor = s.cursor;
-    this.follow = s.follow;
-    this.scroll = s.scroll;
-    this.detailScroll = s.detailScroll;
-    this.codeOpen = new Set(s.codeOpen);
-    this.folded = new Set(s.folded);
-    this.diffs = new Set(s.diffs);
     this.section = s.section;
-    this.filter = s.filter;
-    this.chainView = s.chain ?? false;
-    this.chainOrder = s.chainOrder ?? this.chainOrder;
+    this.restoreReading(s);
     this.typing = s.typing ?? false;
     this.findFrom = s.findFrom;
     this.mode = s.mode;
@@ -484,19 +508,32 @@ export class NotebookView implements Component, Focusable {
     this.packages.pane.snapshot = s.packageSnapshot;
     this.packages.pane.tree = s.packageTree;
     this.packages.pane.treeError = s.packageTreeError;
-    this.variables.cursor = s.varCursor;
-    this.variables.filter = s.varFilter;
-    this.variables.sort = s.varSort ?? "name";
-    this.variables.detail = s.varDetail ?? false;
-    this.variables.scroll = s.varScroll ?? 0;
-    this.codeOffsets = new Map(s.codeOffsets ?? []);
-    this.diagramSources = new Set(s.diagramSources ?? []);
-    this.disclosures = new Map(s.disclosures ?? []);
-    this.sectionCodeOpen = new Set(s.sectionCodeOpen ?? []);
-    this.sectionCodeFolded = new Set(s.sectionCodeFolded ?? []);
-    this.focusedBlock = s.focusedBlock;
-    // So the detail's scroll survives the first render.
-    this.detailKey = `${s.cursor ?? ""}\0${s.section}`;
+  }
+
+  private restoreReading(s?: ViewState): void {
+    this.cursor = s?.cursor;
+    this.follow = s?.follow ?? true;
+    this.cellListScroll = s?.scroll ?? 0;
+    this.varListScroll = s?.varListScroll ?? 0;
+    this.detailScroll = s?.detailScroll ?? 0;
+    this.codeOpen = new Set(s?.codeOpen ?? []);
+    this.folded = new Set(s?.folded ?? []);
+    this.diffs = new Set(s?.diffs ?? []);
+    this.filter = s?.filter ?? "";
+    this.chainView = s?.chain ?? false;
+    this.chainOrder = s?.chainOrder ?? this.actions.chainOrder ?? "file";
+    this.variables.cursor = s?.varCursor;
+    this.variables.filter = s?.varFilter ?? "";
+    this.variables.sort = s?.varSort ?? "name";
+    this.variables.detail = s?.varDetail ?? false;
+    this.variables.scroll = s?.varScroll ?? 0;
+    this.codeOffsets = new Map((s?.codeOffsets ?? []).map(([id, state]) => [id, { ...state }]));
+    this.diagramSources = new Set(s?.diagramSources ?? []);
+    this.disclosures = new Map(s?.disclosures ?? []);
+    this.sectionCodeOpen = new Set(s?.sectionCodeOpen ?? []);
+    this.sectionCodeFolded = new Set(s?.sectionCodeFolded ?? []);
+    this.focusedBlock = s?.focusedBlock;
+    this.detailKey = `${s?.cursor ?? ""}\0${this.section}`;
   }
 
   /** Esc: docked, back to the chat; full screen, out of the view. */
@@ -694,29 +731,70 @@ export class NotebookView implements Component, Focusable {
     this.tui.requestRender();
   }
 
-  /** Moves to the next (or previous) followed notebook, starting it afresh. */
+  private notebookFollowing(): boolean {
+    return this.notebookFollowOverride ?? (this.actions.followNotebooks === "always" || ((this.actions.followNotebooks ?? "docked") === "docked" && !!this.actions.docked));
+  }
+
+  private target(key: string): Followed | undefined {
+    return this.actions.followed().find(f => notebookKey(f) === key && f.connection === "connected" && f.notebook.ready);
+  }
+
+  private protectedNotebookTarget(explicit = false): boolean {
+    return this.editors.active || !!this.dock || !!this.scratch?.running || !!this.tables.active || !!this.widgets.active || !!this.widgets.dragging || this.live.inspecting || this.live.dragging || !!this.palette || this.help || this.typing || !!this.messageView || this.timing || this.sourceFocus || this.confirming || !!this.actions.docked?.locked?.() || !!(this.armed.target || this.armed.run || this.armed.stop || this.armed.unmark) || (explicit ? this.mode !== "cells" && this.mode !== "variables" : this.commandMode() !== "notebook");
+  }
+
+  private syncNotebookTarget(): void {
+    const target = this.actions.agentTarget?.();
+    if (!target || (this.seenNotebookTarget !== undefined && target.seq <= this.seenNotebookTarget)) return;
+    this.seenNotebookTarget = target.seq;
+    if (!this.notebookFollowing() || Date.now() - this.lastInput < FOLLOW_GRACE_MS || this.protectedNotebookTarget() || !this.target(target.key)) return;
+    if (this.selectNotebook(target.key, "agent")) this.resumeFollow("agent");
+  }
+
+  private selectNotebook(key: string, _reason: "manual" | "agent"): boolean {
+    if (key === this.key || this.editors.active || this.dock || this.scratch?.running || this.live.dragging) return false;
+    this.remember();
+    this.live.resetInteraction();
+    this.key = key;
+    this.armed.clear();
+    this.note = undefined;
+    this.timing = false;
+    this.typing = false;
+    this.findFrom = undefined;
+    this.help = false;
+    this.helpView = new Help();
+    this.palette = undefined;
+    this.paletteRect = undefined;
+    this.messageView = undefined;
+    this.messageOverflow = false;
+    this.sourceFocus = false;
+    this.scratch = undefined;
+    this.widgets = new WidgetController(this.host);
+    this.tables = new TableController(this.host);
+    this.packages.dispose();
+    this.packages = new PackagesController(this.host);
+    this.part = undefined;
+    this.partCell = undefined;
+    this.scrollToPart = false;
+    this.lastParts = [];
+    this.lastRows = [];
+    this.lastOutline = [];
+    this.lastDetail = [];
+    this.lastCellRows.clear();
+    this.lastChainId = undefined;
+    this.keepRow = undefined;
+    this.reveal = false;
+    this.diagramBlocks.clear();
+    this.diagramRows = (source, options) => this.renderDiagram(source, options);
+    this.restoreReading(this.notebookStates.get(key));
+    return true;
+  }
+
   private switchNotebook(by: 1 | -1): void {
-    if (this.editors.active) return;
     const all = this.actions.followed();
     const i = all.findIndex((o) => notebookKey(o) === this.key);
     const next = all[((i + by) % Math.max(1, all.length) + all.length) % Math.max(1, all.length)];
-    if (!next || notebookKey(next) === this.key) return;
-    this.key = notebookKey(next);
-    this.scroll = 0;
-    this.follow = true;
-    this.cursor = undefined;
-    this.chainView = false;
-    this.filter = "";
-    this.variables.filter = "";
-    this.variables.cursor = undefined;
-    this.folded.clear();
-    this.diffs.clear();
-    this.codeOpen.clear();
-    this.sectionCodeFolded.clear();
-    this.detailScroll = 0;
-    this.widgets.active = undefined;
-    this.tables.active = undefined;
-    this.part = undefined;
+    if (next) this.selectNotebook(notebookKey(next), "manual");
   }
 
   // --- docked prompts -------------------------------------------------------------------------
@@ -955,8 +1033,10 @@ export class NotebookView implements Component, Focusable {
   }
 
   handleInput(data: string): void {
-    if (this.closed || this.confirming) return;
+    if (this.closed) return;
     this.lastInput = Date.now();
+    this.syncNotebookTarget();
+    if (this.confirming) return;
     this.syncConfirmation();
     if (this.ownerInput(data)) return;
     const command = commandFor(this.commandMode(), data);
@@ -1024,6 +1104,21 @@ export class NotebookView implements Component, Focusable {
 
   /** Keys every mode shares, then the mode that is open (widgets, table, packages, variables). */
   private sharedInput(command: Command, data: string): boolean {
+    if (command.id === "notebook-follow") {
+      if (isKeyRepeat(data)) return true;
+      const following = !this.notebookFollowing();
+      this.notebookFollowOverride = following;
+      if (!following) this.note = "Pinned to this notebook. J follows the agent between notebooks.";
+      else {
+        const target = this.actions.agentTarget?.();
+        if (target) this.seenNotebookTarget = target.seq;
+        const available = target && this.target(target.key);
+        if (available && !this.protectedNotebookTarget(true)) this.selectNotebook(target!.key, "agent");
+        this.note = `Following the agent between notebooks. J pins this notebook.${available ? "" : " No connected agent target yet."}`;
+      }
+      this.tui.requestRender();
+      return true;
+    }
     if (command.id === "palette") {
       this.palette = new Palette(this.commandMode());
       this.tui.requestRender(); return true;
@@ -1541,6 +1636,7 @@ export class NotebookView implements Component, Focusable {
   }
 
   private renderBase(width: number): string[] {
+    this.syncNotebookTarget();
     const th = this.theme;
     const inner = bodyWidth(width);
     const row = (s: string) => frameRow(s, width, th);
@@ -1549,7 +1645,10 @@ export class NotebookView implements Component, Focusable {
     const f = this.current();
     this.editors.updateCurrent(f);
     const file = basename(f?.attachment.path ?? notebookPath(this.key));
-    const out = [this.actions.docked ? dockedBanner(file, width, th, this.actions.docked.focused()) : banner(`Notebook ${file}`, width, th)];
+    const target = this.actions.agentTarget?.();
+    const agent = target && target.key !== this.key ? this.target(target.key) : undefined;
+    const hint = this.actions.followed().length > 1 ? ` · ${this.notebookFollowing() ? "agent notebooks · J pin" : "pinned · J follow"}${agent ? ` · agent ${basename(agent.attachment.path)}${shortWhere(agent.attachment.url) ?? ""}` : ""}` : "";
+    const out = [this.actions.docked ? dockedBanner(file, width, th, this.actions.docked.focused(), hint) : banner(`Notebook ${file}${hint}`, width, th)];
     if (!f && this.dock) this.closeDock();
     if (!f) this.widgets.active = undefined;
     else if (this.widgets.active) this.widgets.driven(f);
@@ -1885,6 +1984,8 @@ export class NotebookView implements Component, Focusable {
   /** `u`: put the agent's code back (or delete the cell it made), after saying what reruns downstream. */
   private revertCommand(f: Followed): void {
     const nb = f.notebook;
+    const sourceKey = notebookKey(f);
+    const ownsView = () => !this.closed && this.current()?.notebook === nb;
     const c = this.cursorCell(f);
     const change = c ? nb.agentChanges.get(c.id) : undefined;
     if (!c || !change || change.kind === "deleted") { this.note = "The agent has not changed this cell since your last message."; return; }
@@ -1904,19 +2005,23 @@ export class NotebookView implements Component, Focusable {
       try {
         if (created) {
           await this.actions.deleteCell!(f, c.id, expected);
-          this.note = `Deleted ${title}.`;
+          if (ownsView()) this.note = `Deleted ${title}.`;
         } else {
           const receipt = await this.actions.saveCell!(f, c.id, change.before, expected);
           nb.clearAgentChange(c.id);
-          this.diffs.delete(c.id);
-          if (choice === "Revert and run" && this.actions.runSavedCell) { await this.actions.runSavedCell(f, c.id, receipt.canonicalCode); this.note = `Reverted ${title} and started it.`; }
-          else this.note = `Reverted ${title}.`;
+          const cached = this.notebookStates.get(sourceKey);
+          if (cached) cached.diffs = cached.diffs.filter(id => id !== c.id);
+          if (ownsView()) this.diffs.delete(c.id);
+          if (choice === "Revert and run" && this.actions.runSavedCell) {
+            await this.actions.runSavedCell(f, c.id, receipt.canonicalCode);
+            if (ownsView()) this.note = `Reverted ${title} and started it.`;
+          } else if (ownsView()) this.note = `Reverted ${title}.`;
         }
       } catch (e) {
-        this.note = `Could not ${created ? "delete" : "revert"} ${title}: ${message(e)}`;
+        if (ownsView()) this.note = `Could not ${created ? "delete" : "revert"} ${title}: ${message(e)}`;
       }
-      this.renderReady();
-    }).catch((e) => { this.note = message(e); this.renderReady(); });
+      if (ownsView()) this.renderReady();
+    }).catch((e) => { if (ownsView()) { this.note = message(e); this.renderReady(); } });
   }
 
   private async confirm(question: string, choices: readonly string[]): Promise<string | undefined> {
@@ -2057,6 +2162,10 @@ export class NotebookView implements Component, Focusable {
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (["press", "click", "drag", "release", "wheel"].includes(event.type)) {
+      this.lastInput = Date.now();
+      this.syncNotebookTarget();
+    }
     if (this.confirming) return { handled: true };
     if (this.messageView) {
       if (event.type === "wheel") { this.messageView.wheel(event.wheelDelta ?? 0); this.tui.requestRender(); }
@@ -2206,6 +2315,9 @@ export class NotebookView implements Component, Focusable {
   }
 
   dispose(): void {
+    if (this.closed) return;
+    this.remember();
+    this.unsubscribeTarget?.();
     if (!this.closed && !this.actions.docked) Painter.for(this.tui)?.setExclusive(false);
     this.closed = true;
     this.unbindEditor?.();

@@ -170,15 +170,23 @@ export class LiveCharts {
   mouse(e: TuiMouseEvent): { handled: boolean; capture?: boolean } | undefined {
     const hit = this.rects.find((r) => e.y >= r.top && e.y < r.top + r.geometry.rows && e.x >= r.left && e.x < r.left + r.geometry.cols);
     const target = this.pressed ?? hit;
+    if (e.type === "release") this.pressed = undefined;
     if (!target) return undefined;
     const state = this.states.get(target.output);
     if (state?.status !== "ready") return undefined;
     const type = e.type === "click" ? undefined : e.type;
     if (!type) return { handled: true };
     if (e.type === "press") this.pressed = target;
-    if (e.type === "release") this.pressed = undefined;
     state.page.pointer({ type, x: e.x - target.left + 0.5, y: e.y - target.top + 0.5, button: e.button, ...(e.wheelDelta !== undefined ? { wheelDelta: e.wheelDelta } : {}) });
     return { handled: true, ...(e.type === "press" ? { capture: true } : {}) };
+  }
+
+  get dragging(): boolean { return this.pressed !== undefined; }
+
+  resetInteraction(): void {
+    this.leave();
+    this.rects = [];
+    this.pressed = undefined;
   }
 
   get inspecting(): boolean {

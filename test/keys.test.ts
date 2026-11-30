@@ -67,6 +67,16 @@ test("F jumps only in notebook mode, while f follows and table F clears filters"
   expect(commandFor("notebook", paletteInput(command!, "notebook")!)?.id).toBe("jump-running");
 });
 
+test("J follows notebooks only in reading modes and round-trips through the palette", () => {
+  for (const mode of ["notebook", "variables"] as const) {
+    for (const data of ["J", "\x1b[106;2u", "\x1b[106:74;2:1u"]) expect(commandFor(mode, data)?.id).toBe("notebook-follow");
+    const command = paletteCommands(mode).find(c => c.id === "notebook-follow")!;
+    expect(commandFor(mode, paletteInput(command, mode)!)?.id).toBe(command.id);
+  }
+  expect(commandFor("chart", "J")?.id).toBe("chart-down-far");
+  expect(commandFor("editor", "J")).toBeUndefined();
+});
+
 test("encoded printable bindings preserve uppercase and shifted punctuation", () => {
   for (const [data, id] of [
     ["\x1b[103u", "first"], ["\x1b[71u", "last"],
@@ -77,7 +87,7 @@ test("encoded printable bindings preserve uppercase and shifted punctuation", ()
     ["\x1b[35;2u", "numbers"], ["\x1b[51:35;2:2u", "numbers"],
     ["\x1b[106;65:2u", "down"],
   ]) expect(commandFor("notebook", data!)?.id, data).toBe(id);
-  expect(commandFor("notebook", "\x1b[106;2:2u")).toBeUndefined();
+  expect(commandFor("notebook", "\x1b[106;2:2u")?.id).toBe("notebook-follow");
   expect(commandFor("chart", "\x1b[106;2:2u")?.id).toBe("chart-down-far");
 });
 

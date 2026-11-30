@@ -206,6 +206,7 @@ Generated from `src/ui/keys.ts`; do not edit. The `?` cheat sheet in the view sh
 | `\|` | dock / fullscreen | notebook, variables, packages, chart |
 | `{` | previous notebook | notebook, variables |
 | `}` | next notebook | notebook, variables |
+| `J` | follow agent notebooks / pin: Toggle following the agent between notebooks; independent of f within a notebook | notebook, variables |
 | `Esc` / `Ctrl+C` / `q` / `h` / `←` | back to Pi: Escape focuses docked chat; q closes a docked notebook | notebook |
 | `o` | open browser | notebook |
 | `S` | stop server: Press twice to stop the notebook server | notebook |

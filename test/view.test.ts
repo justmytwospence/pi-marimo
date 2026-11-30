@@ -43,6 +43,7 @@ function fakeEditors() {
     draft(value: string) { text = value; options.onDraft?.(value); redraw(); } };
 }
 const editorReady = async () => { await Promise.resolve(); await Promise.resolve(); };
+const withoutInputTime = <T extends { lastInput?: number }>(state: T) => { const { lastInput: _lastInput, ...rest } = state; return rest; };
 const plain = (text: string) => text.replace(/\x1b\[[0-9;]*m|\x1b_pi:[^\x07]*\x07/gu, "");
 
 const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text };
@@ -403,6 +404,21 @@ test("STEP2 Mermaid source toggle keeps independent fenced blocks and invalidate
     v.handleInput("s");
     v.render(120);
     expect((v as any).lastDetail.filter((r: any) => r.text.includes("Mermaid:")).length).toBe(2);
+  } finally { v.dispose(); }
+});
+
+test("Mermaid blocks are registered again after switching between identical notebooks", () => {
+  const code = 'mo.md("""# Diagram\n\n```mermaid\nflowchart LR\nA-->B\n```\n""")';
+  const a = nbWith([{ id: "m", code }]);
+  const b = nbWith([{ id: "m", code }]); b.attachment.url = "http://other.invalid";
+  const v = new NotebookView(tui as any, theme, notebookKey(a), { followed: () => [a, b], interrupt: async () => {}, openInBrowser: () => {} }, () => {});
+  try {
+    v.render(120); v.handleInput("}"); v.render(120); v.handleInput("{"); v.render(120);
+    const id = (v as any).lastDetail.find((r: any) => r.blockId)?.blockId;
+    expect(id).toBeTruthy();
+    (v as any).focusedBlock = id; v.handleInput("s"); v.render(120);
+    expect(v.snapshot().diagramSources).toContain(id);
+    expect((v as any).lastDetail.some((r: any) => r.text.includes("A-->B"))).toBe(true);
   } finally { v.dispose(); }
 });
 
@@ -2415,11 +2431,11 @@ test.each([false, true])("palette retains bounded notebook context and reading s
     }
     const { palette, ...reading } = v.snapshot();
     expect(palette?.query).toBe("run cell");
-    expect(reading).toEqual(state);
+    expect(withoutInputTime(reading)).toEqual(withoutInputTime(state));
     expect(metadata()).toEqual(underlying);
     v.handleInput("\x1b");
     expect(v.render(120)).toEqual(before);
-    expect(v.snapshot()).toEqual(state);
+    expect(withoutInputTime(v.snapshot())).toEqual(withoutInputTime(state));
   } finally { v.dispose(); }
 });
 
@@ -2457,10 +2473,10 @@ test("palette mouse uses centered result interiors, swallows outside gestures an
     const saved = v.snapshot();
     for (const type of ["move", "drag", "release", "wheel"]) {
       expect(mouse(type, 1, 2, { wheelDelta: 3 })).toEqual({ handled: true });
-      expect(v.snapshot()).toEqual(saved);
+      expect(withoutInputTime(v.snapshot())).toEqual(withoutInputTime(saved));
     }
     expect(mouse("press", 1, 2)).toEqual({ handled: true, render: false });
-    expect(v.snapshot()).toEqual(saved);
+    expect(withoutInputTime(v.snapshot())).toEqual(withoutInputTime(saved));
     mouse("wheel", bounds.left + 3, bounds.top + 3, { wheelDelta: 2 });
     expect(v.snapshot().palette?.selected).toBe(2);
     expect(local.requestRender).toHaveBeenCalled();
@@ -2506,7 +2522,7 @@ test.each(["widget", "table"])("palette outside input cannot mutate or scroll th
     expect(x).toBeLessThan(paletteBounds(300, 28)!.left);
     for (const type of ["press", "move", "drag", "release", "wheel"]) {
       v.handleMouse(helpMouse(type, { x, y: 4, width: 300, height: 28, wheelDelta: -3, clickCount: 2 }));
-      expect(v.snapshot()).toEqual(saved);
+      expect(withoutInputTime(v.snapshot())).toEqual(withoutInputTime(saved));
     }
     v.handleMouse(helpMouse("click", { x, y: 4, width: 300, height: 28, clickCount: 2 }));
     expect(v.snapshot().palette).toBeUndefined();
@@ -2752,7 +2768,7 @@ test("STEP6 package help cannot refresh, mutate, confirm, or change the selected
     for (const key of ["j", "G", "\t", "a", "u", "x", "r", "\r", "P"]) v.handleInput(key);
     for (const spy of [reconcile, mutate, dependencyTree, confirm]) expect(spy).not.toHaveBeenCalled();
     expect(v.snapshot().help).toBeDefined();
-    v.handleInput("?"); expect(v.snapshot()).toMatchObject(before);
+    v.handleInput("?"); expect(withoutInputTime(v.snapshot())).toMatchObject(withoutInputTime(before));
   } finally { v.dispose(); }
 });
 
@@ -2896,7 +2912,7 @@ test.each([
     moved = make(f, { initial: v.snapshot() });
     expect(screen(moved)).toContain("Keyboard shortcuts");
     moved.handleInput("?"); screen(moved);
-    expect(moved.snapshot()).toMatchObject(before);
+    expect(withoutInputTime(moved.snapshot())).toMatchObject(withoutInputTime(before));
   } finally { v.dispose(); moved?.dispose(); }
 });
 
@@ -2977,7 +2993,7 @@ test("help rail clicks select categories without changing the notebook; closing 
     expect(tui.requestRender).toHaveBeenCalled();
     expect(v.snapshot().cursor).toBe(before.cursor);
     v.handleInput("?");
-    expect(v.snapshot()).toMatchObject(before);
+    expect(withoutInputTime(v.snapshot())).toMatchObject(withoutInputTime(before));
     v.handleInput("v"); expect(v.snapshot().mode).toBe("variables");
     v.handleInput("P"); expect(v.snapshot().mode).toBe("packages");
   } finally { v.dispose(); }
@@ -3040,7 +3056,7 @@ test("STEP6 ? is literal while searching help; typing state transfers and ordina
     }
     expect(moved.snapshot().cursor).toBe(before.cursor);
     moved.handleInput("?");
-    expect(moved.snapshot()).toMatchObject(before);
+    expect(withoutInputTime(moved.snapshot())).toMatchObject(withoutInputTime(before));
   } finally { v.dispose(); moved?.dispose(); }
 });
 
@@ -3054,7 +3070,7 @@ test("STEP6 help blocks notebook mutations, navigation and mouse activation", ()
     for (const type of ["press", "click", "drag", "release"]) v.handleMouse(helpMouse(type, { clickCount: 2 }));
     expect(v.snapshot().help).toBeDefined();
     for (const spy of [run, interrupt, stopServers, openInBrowser, ask, dock]) expect(spy).not.toHaveBeenCalled();
-    v.handleInput("?"); expect(v.snapshot()).toMatchObject(before);
+    v.handleInput("?"); expect(withoutInputTime(v.snapshot())).toMatchObject(withoutInputTime(before));
   } finally { v.dispose(); }
 });
 
@@ -3069,7 +3085,7 @@ test.each(["t", "w"])("STEP6 %s help prevents table/widget mutations and navigat
     for (const data of ["j", "l", " ", "s", "S", "]", "+", "x", "r", "\r"]) v.handleInput(data);
     v.handleMouse(helpMouse("click")); v.handleMouse(helpMouse("wheel", { wheelDelta: 1 }));
     expect(call).not.toHaveBeenCalled(); expect(setWidget).not.toHaveBeenCalled(); expect(setTableSelection).not.toHaveBeenCalled();
-    v.handleInput("?"); expect(v.snapshot()).toMatchObject(before);
+    v.handleInput("?"); expect(withoutInputTime(v.snapshot())).toMatchObject(withoutInputTime(before));
   } finally { v.dispose(); }
 });
 
@@ -3443,6 +3459,178 @@ test("chainFollow wave turns the chain view on at the first run while following;
   }
 });
 
+describe("following agent notebook targets", () => {
+  function fixture(options: Partial<ConstructorParameters<typeof NotebookView>[3]> = {}) {
+    const a = followed("http://one.invalid");
+    const b = followed("http://two.invalid");
+    const states = new Map();
+    let target: { seq: number; key: string } | undefined;
+    const listeners = new Set<() => void>();
+    const actions: ConstructorParameters<typeof NotebookView>[3] = {
+      followed: () => [a, b], interrupt: async () => {}, openInBrowser: () => {},
+      docked: { focused: () => false, focusMain: () => {} }, notebookStates: states,
+      agentTarget: () => target, onAgentTarget: fn => { listeners.add(fn); return () => { listeners.delete(fn); }; }, ...options,
+    };
+    const view = new NotebookView(tui as any, theme, notebookKey(a), actions, () => {});
+    let seq = 0;
+    const publish = (key: string) => { target = { seq: ++seq, key }; for (const fn of listeners) fn(); };
+    return { a, b, view, actions, states, listeners, publish };
+  }
+
+  test("subscribed dispatches follow in the dock, consume protected signals and unsubscribe", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(100000);
+    const { a, b, view, publish, listeners } = fixture();
+    try {
+      publish(notebookKey(b));
+      expect(view.notebook).toBe(notebookKey(b));
+      view.handleInput("j");
+      publish(notebookKey(a));
+      vi.setSystemTime(106000);
+      view.render(100);
+      expect(view.notebook).toBe(notebookKey(b));
+      publish(notebookKey(a));
+      expect(view.notebook).toBe(notebookKey(a));
+    } finally { view.dispose(); vi.useRealTimers(); }
+    expect(listeners.size).toBe(0);
+  });
+
+  test("presentation defaults, explicit catch-up and independent cell follow", () => {
+    const { a, b, view, publish } = fixture({ docked: undefined, autoFollow: "manual" });
+    try {
+      view.handleInput("j");
+      publish(notebookKey(b));
+      expect(view.notebook).toBe(notebookKey(a));
+      view.handleInput("J");
+      expect(view.notebook).toBe(notebookKey(b));
+      view.handleInput("J");
+      publish(notebookKey(a));
+      expect(view.notebook).toBe(notebookKey(b));
+      view.handleInput("\x1b[106;2:2u");
+      expect(view.snapshot().notebookFollowOverride).toBe(false);
+      view.handleInput("J");
+      expect(view.notebook).toBe(notebookKey(a));
+      expect(view.snapshot().follow).toBe(false);
+    } finally { view.dispose(); }
+  });
+
+  test("getter-only views coalesce targets and transfer presentation state explicitly", () => {
+    const { a, b, view, actions, publish, states } = fixture({ onAgentTarget: undefined });
+    try {
+      publish(notebookKey(b)); publish(notebookKey(a)); publish(notebookKey(b));
+      expect(view.notebook).toBe(notebookKey(a));
+      view.render(100);
+      expect(view.notebook).toBe(notebookKey(b));
+      view.handleInput("J");
+      const transfer = view.snapshot();
+      const moved = new NotebookView(tui as any, theme, notebookKey(b), { ...actions, docked: undefined, initial: transfer }, () => {});
+      try {
+        expect(moved.snapshot()).toMatchObject({ notebookFollowOverride: false, seenNotebookTarget: transfer.seenNotebookTarget, lastInput: transfer.lastInput });
+      } finally { moved.dispose(); }
+      expect(states.has(notebookKey(b))).toBe(true);
+    } finally { view.dispose(); }
+  });
+
+  test("automatic modes, invalid targets and synchronous interaction guards consume signals", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(100000);
+    const locked = { value: false };
+    const { a, b, view, publish } = fixture({ followNotebooks: "always", docked: { focused: () => false, focusMain: () => {}, locked: () => locked.value } });
+    try {
+      locked.value = true; publish(notebookKey(b)); locked.value = false;
+      view.render(100); expect(view.notebook).toBe(notebookKey(a));
+      b.connection = "disconnected"; publish(notebookKey(b)); b.connection = "connected";
+      view.render(100); expect(view.notebook).toBe(notebookKey(a));
+      publish("missing"); expect(view.notebook).toBe(notebookKey(a));
+      view.handleInput("?"); publish(notebookKey(b)); view.handleInput("?");
+      vi.setSystemTime(106000); view.render(100); expect(view.notebook).toBe(notebookKey(a));
+      view.handleMouse(helpMouse("wheel", { x: 5, y: 5, width: 100, height: 28, wheelDelta: 1 }));
+      publish(notebookKey(b));
+      vi.setSystemTime(112000); view.render(100); expect(view.notebook).toBe(notebookKey(a));
+      publish(notebookKey(b)); expect(view.notebook).toBe(notebookKey(b));
+    } finally { view.dispose(); vi.useRealTimers(); }
+    const manual = fixture({ followNotebooks: "manual" });
+    try { manual.publish(notebookKey(manual.b)); expect(manual.view.notebook).toBe(notebookKey(manual.a)); }
+    finally { manual.view.dispose(); }
+  });
+
+  test("chart capture consumes targets and blocks manual switches until release", () => {
+    vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(100000);
+    const { a, b, view, publish } = fixture();
+    const live = (view as any).live;
+    try {
+      live.pressed = { output: {}, top: 0, left: 0, geometry: { cols: 10, rows: 5 } };
+      vi.setSystemTime(106000);
+      publish(notebookKey(b));
+      view.handleInput("}");
+      expect(view.notebook).toBe(notebookKey(a));
+      live.mouse({ type: "release", x: 0, y: 0 });
+      vi.setSystemTime(112000); view.render(100);
+      expect(view.notebook).toBe(notebookKey(a));
+      publish(notebookKey(b)); expect(view.notebook).toBe(notebookKey(b));
+    } finally { view.dispose(); vi.useRealTimers(); }
+  });
+
+  test("cell and variable list and detail scrolls survive independently", () => {
+    const { a, b, view, actions } = fixture();
+    const v = view as any;
+    try {
+      v.follow = false; v.cursor = "cell-70"; v.scroll = 60;
+      v.mode = "variables"; v.scroll = 12; v.variables.scroll = 7;
+      view.handleInput("}"); view.handleInput("{");
+      expect(view.snapshot()).toMatchObject({ scroll: 60, varListScroll: 12, varScroll: 7 });
+      v.mode = "cells"; view.dispose();
+      const reopened = new NotebookView(tui as any, theme, notebookKey(a), actions, () => {});
+      try { reopened.render(120); expect(reopened.snapshot().cursor).toBe("cell-70"); expect(reopened.snapshot().scroll).toBe(60); }
+      finally { reopened.dispose(); }
+    } finally { view.dispose(); }
+  });
+
+  test("notebook switches keep variable mode and restore independent reading choices", () => {
+    const { a, b, view } = fixture();
+    try {
+      const internal = view as any;
+      internal.cursor = "cell-3";
+      internal.folded.add("cell-2");
+      internal.codeOffsets.set("cell-3:source", { x: 4 });
+      internal.detailScroll = 7;
+      internal.variables.cursor = "alpha";
+      internal.variables.filter = "alp";
+      internal.variables.sort = "type";
+      internal.variables.detail = true;
+      internal.variables.scroll = 4;
+      internal.mode = "variables";
+      view.handleInput("}");
+      expect(view.notebook).toBe(notebookKey(b));
+      expect(view.snapshot()).toMatchObject({ mode: "variables", varFilter: "", folded: [] });
+      view.handleInput("{");
+      expect(view.notebook).toBe(notebookKey(a));
+      expect(view.snapshot()).toMatchObject({ mode: "variables", cursor: "cell-3", folded: ["cell-2"], detailScroll: 7, varCursor: "alpha", varFilter: "alp", varSort: "type", varDetail: true, varScroll: 4, codeOffsets: [["cell-3:source", { x: 4 }]] });
+    } finally { view.dispose(); }
+  });
+
+  test("restores notebook reading state across switches and fresh views without stale target replay", () => {
+    const { a, b, view, actions, states, publish } = fixture();
+    view.render(100);
+    view.handleInput("j");
+    const original = view.snapshot();
+    view.handleInput("}");
+    expect(view.notebook).toBe(notebookKey(b));
+    view.handleInput("{");
+    expect(view.snapshot().cursor).toBe(original.cursor);
+    expect(view.snapshot().follow).toBe(false);
+    publish(notebookKey(b));
+    view.dispose();
+    const replacement = new NotebookView(tui as any, theme, notebookKey(a), actions, () => {});
+    try {
+      expect(states.has(notebookKey(a))).toBe(true);
+      replacement.render(100);
+      expect(replacement.notebook).toBe(notebookKey(a));
+      expect(replacement.snapshot().cursor).toBe(original.cursor);
+    } finally { replacement.dispose(); }
+  });
+});
+
 describe("following resumes on its own", () => {
   const setup = (extra: Partial<ConstructorParameters<typeof NotebookView>[3]> = {}) => {
     const state = { busy: false };
@@ -3572,6 +3760,39 @@ describe("reverting the agent's changes", () => {
     return { f, v, confirm, saveCell, deleteCell, runSavedCell };
   };
   const settle = () => new Promise((r) => setTimeout(r, 0));
+
+  test.each(["success", "failure", "disposed", "reconnected"] as const)("pending revert retains origin ownership: %s", async outcome => {
+    const a = nbWith([{ id: "a", code: "x = 2" }]);
+    const b = nbWith([{ id: "a", code: "x = 9" }]);
+    b.attachment.url = "http://other.invalid";
+    a.notebook.agentChanges.set("a", { kind: "edited", before: "x = 1", at: 1 });
+    let resolve!: (value: { canonicalCode: string; requestId: string }) => void;
+    let reject!: (error: Error) => void;
+    const pending = new Promise<{ canonicalCode: string; requestId: string }>((yes, no) => { resolve = yes; reject = no; });
+    let currentA = a;
+    const states = new Map();
+    const v = new NotebookView(tui as any, theme, notebookKey(a), {
+      followed: () => [currentA, b], interrupt: async () => {}, openInBrowser: () => {}, notebookStates: states,
+      confirm: async () => "Revert", saveCell: async () => pending,
+    }, () => {});
+    try {
+      (v as any).cursor = "a"; (v as any).diffs.add("a");
+      v.handleInput("u"); await Promise.resolve(); await Promise.resolve();
+      if (outcome === "disposed") v.dispose();
+      else if (outcome === "reconnected") currentA = { ...a, notebook: new NotebookState() };
+      else { v.handleInput("}"); (v as any).diffs.add("a"); }
+      if (outcome === "failure") reject(new Error("failed")); else resolve({ canonicalCode: "x = 1", requestId: "r" });
+      await settle();
+      if (outcome === "success" || outcome === "failure") {
+        expect(v.notebook).toBe(notebookKey(b));
+        expect(v.snapshot().diffs).toContain("a");
+        expect(v.snapshot().note ?? "").not.toMatch(/Reverted|Could not/);
+        expect(states.get(notebookKey(a)).diffs.includes("a")).toBe(outcome === "failure");
+      }
+      expect(a.notebook.agentChanges.has("a")).toBe(outcome === "failure");
+      if (outcome === "reconnected") expect(v.snapshot().diffs).toContain("a");
+    } finally { v.dispose(); }
+  });
 
   test("u restores the code from before the change, after naming what reruns downstream", async () => {
     const { f, v, confirm, saveCell } = setup("edited");

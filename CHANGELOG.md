@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The dock follows the agent between notebooks; `J` pins a notebook or resumes following, independently of cell following. Reading positions are retained when switching.
+
 ## 0.9.2
 
 - Pi targets the followed marimo kernel for notebook edits and runs, whether a browser is attached or not. An initial browser-free action waits for that kernel to be ready. Source updates do not implicitly rerun unrelated cells.

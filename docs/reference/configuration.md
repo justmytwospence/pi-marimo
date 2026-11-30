@@ -11,7 +11,7 @@ Settings live in `marimo.json`.
   "liveCharts": true,
   "view": {
     "code": "open", "outputs": false, "split": false, "autoSplit": true,
-    "chain": { "order": "file", "follow": "manual" },
+    "chain": { "order": "file", "follow": "manual" }, "followNotebooks": "docked",
     "lineNumbers": false, "diagnostics": "all", "showOutput": true, "icons": true,
     "editor": {
       "command": "nvim",
@@ -36,6 +36,7 @@ Settings live in `marimo.json`.
 | `view.autoSplit` | `true` | dock a notebook when the agent starts running it |
 | `view.chain.order` | `"file"` | the run chain's starting order: `"file"` or `"run"` |
 | `view.follow` | `"agent"` | when following the running cell resumes after you move away: `"agent"` when the agent starts a turn or runs cells during one, `"always"` at any run, `"manual"` only with `f` |
+| `view.followNotebooks` | `"docked"` | follow explicit agent notebook targets in the dock; `"always"` also follows in full screen, `"manual"` starts pinned in both. `J` toggles this independently of cell following |
 | `view.chain.follow` | `"manual"` | `"wave"` shows the run chain when a run starts while you are following |
 | `view.lineNumbers` | `false` | line numbers in source, fenced code and editor |
 | `view.diagnostics` | `"all"` | `"all"`, `"errors"`, `"warnings"` or `"none"` |

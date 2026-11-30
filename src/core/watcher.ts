@@ -266,6 +266,17 @@ export class MarimoWatcher {
     return targets.map((t) => this.match(t)?.attachment.path).filter((p): p is string => p !== undefined);
   }
 
+  /** Resolve clear targets in dispatch order without changing engagement or ranking. */
+  resolvedTargets(targets: readonly PairTarget[]): Followed[] {
+    const followed = new Map(this.followed().map((f) => [f.notebook, f]));
+    return targets.flatMap((target) => {
+      if (target.unresolved) return [];
+      const match = this.match(target);
+      const found = match && followed.get(match.notebook);
+      return found ? [found] : [];
+    });
+  }
+
   /**
    * Note that this session's agent works in these notebooks (from its marimo-pair calls), making
    * the last one current for this session. Returns whether any followed notebook matched.

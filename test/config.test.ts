@@ -27,6 +27,7 @@ afterEach(() => {
 test("marimo.json: defaults without files, the project's file on top, wrong types ignored", () => {
   expect(loadConfig("marimo", DEFAULT_CONFIG, project)).toEqual(DEFAULT_CONFIG);
   expect(DEFAULT_CONFIG.view.icons).toBe(true);
+  expect(DEFAULT_CONFIG.view.followNotebooks).toBe("docked");
   mkdirSync(join(home, "agent"), { recursive: true });
   writeFileSync(join(home, "agent", "marimo.json"), JSON.stringify({ maxNotebooks: 5, liveCharts: false }));
   mkdirSync(join(project, ".pi"), { recursive: true });
@@ -59,12 +60,13 @@ test("execution settings preserve precedence, normalize enum values and filter c
 
 test("view settings retain loader precedence and wrong-type fallback before semantic normalization", () => {
   mkdirSync(join(home, "agent"), { recursive: true });
-  writeFileSync(join(home, "agent", "marimo.json"), JSON.stringify({ view: { lineNumbers: true, showOutput: false, editor: { options: { tabstop: 8 } } } }));
+  writeFileSync(join(home, "agent", "marimo.json"), JSON.stringify({ view: { lineNumbers: true, showOutput: false, followNotebooks: "always", editor: { options: { tabstop: 8 } } } }));
   mkdirSync(join(project, ".pi"), { recursive: true });
-  writeFileSync(join(project, ".pi", "marimo.json"), JSON.stringify({ view: { lineNumbers: "no", outputs: true, diagnostics: "invalid", editor: { options: { tabstop: 50 } } } }));
+  writeFileSync(join(project, ".pi", "marimo.json"), JSON.stringify({ view: { lineNumbers: "no", outputs: true, diagnostics: "invalid", followNotebooks: "manual", editor: { options: { tabstop: 50 } } } }));
   const merged = loadConfig("marimo", DEFAULT_CONFIG, project);
   expect(merged.view.lineNumbers).toBe(true);
   expect(merged.view.outputs).toBe(true);
+  expect(merged.view.followNotebooks).toBe("manual");
   expect(merged.view.diagnostics).toBe("invalid");
   const preferences = normalizeViewPreferences(merged.view);
   expect(preferences.diagnostics).toBe("all");

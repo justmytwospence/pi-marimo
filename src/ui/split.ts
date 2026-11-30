@@ -83,8 +83,6 @@ export class NotebookSplit {
   private suppressed = false;
   private release: (() => void) | undefined;
   private ctx: ExtensionContext | undefined;
-  /** Where each notebook's docked view was when it closed, so docking it again comes back there. */
-  private readonly states = new Map<string, ViewState>();
 
   constructor(private readonly pi: ExtensionAPI, private readonly make: MakeDockedView, private readonly options: SplitOptions = {}) {
     pi.on("ui_prompt_start" as never, ((event: { kind?: string }) => {
@@ -242,8 +240,9 @@ export class NotebookSplit {
       // Before mounting, so Sidebar unmounts first.
       this.pi.events?.emit?.(SIDE_PANEL_CHANNEL, { id: SIDE_PANEL_ID, open: true });
     }
-    const host: DockedHost = { focused: () => this.focused, focusMain: () => this.focusMain() };
-    this.view = this.make(tui, theme, key, host, () => this.closeByUser(), o.state ?? this.states.get(key));
+    const host: DockedHost = { focused: () => this.focused, focusMain: () => this.focusMain(), locked: () => this.prompts > 0 || this.blocked > 0 };
+    old?.remember();
+    this.view = this.make(tui, theme, key, host, () => this.closeByUser(), o.state);
     this.host.view = this.view;
     this.view.focused = false;
     this.trackFocus(tui);
@@ -309,7 +308,6 @@ export class NotebookSplit {
       return;
     }
     const had = this.focused;
-    if (this.view) this.states.set(this.view.notebook, this.view.snapshot());
     this.layout.unmount();
     this.view?.dispose();
     this.host.view = undefined;
@@ -394,7 +392,6 @@ export class NotebookSplit {
     this.otherPanel = undefined;
     this.suppressed = false;
     this.ctx = undefined;
-    this.states.clear();
     this.tui = undefined;
     this.layout = undefined;
   }
