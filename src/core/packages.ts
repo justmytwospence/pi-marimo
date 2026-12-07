@@ -113,7 +113,7 @@ export interface PackageClientOptions {
   timeoutMs?: number;
 }
 
-// Exact private-API compatibility target inspected in marimo 0.25.0. A new
+// Exact private-API compatibility target inspected in marimo 0.26.0. A new
 // marimo version must be reviewed, not optimistically accepted for mutations.
 const KERNEL_SETUP = `import asyncio, inspect, json, os, sys
 import marimo
@@ -222,7 +222,7 @@ export class PackageClient {
     let submitted = false;
     try {
       const { fingerprint } = await this.list();
-      if (fingerprint.version !== "0.25.0" || !["manager", "install", "remove", "metadata", "notifications"].every(key => fingerprint.capabilities[key])) throw new Error("Package management unavailable for this marimo version or manager");
+      if (fingerprint.version !== "0.26.0" || !["manager", "install", "remove", "metadata", "notifications"].every(key => fingerprint.capabilities[key])) throw new Error("Package management unavailable for this marimo version or manager");
       if (!await confirm({ action, spec, fingerprint, warning: "This kernel environment may be shared with the server or other notebooks. Changes affect every user of this environment.", defaultChoice: "cancel" })) return { status: "cancelled" };
       this.idle();
       if (this.options.notebook.environment.activeMutation) throw new Error("A package operation is already active");
@@ -261,7 +261,7 @@ export class PackageClient {
 
 const MUTATE_BODY = `    if _fp != _args["fingerprint"]:
         _result = {"_rejected": "Environment changed; refresh and confirm again"}
-    elif _fp["version"] != "0.25.0" or not all(_fp["capabilities"].get(key) for key in ("manager", "install", "remove", "metadata", "notifications")):
+    elif _fp["version"] != "0.26.0" or not all(_fp["capabilities"].get(key) for key in ("manager", "install", "remove", "metadata", "notifications")):
         _result = {"_rejected": "Package management unavailable"}
     else:
 ${`    from marimo._runtime.packages.operations import environment_operation

@@ -54,7 +54,7 @@ def environment_operation(action, packages, source, notify):
     calls.append(["statuses", packages])
 def broadcast_notification(notification, *, stream): pass
 def split_packages(spec): return [spec]
-module("marimo", __version__=config.get("version", "0.25.0"))
+module("marimo", __version__=config.get("version", "0.26.0"))
 module("marimo._code_mode", get_context=Context)
 module("msgspec", to_builtins=lambda value: value)
 module("marimo._runtime.packages.operations", environment_operation=environment_operation)
@@ -117,7 +117,7 @@ test.each(["install", "upgrade", "remove"] as const)("%s exact private adapter, 
   const confirm = vi.fn(async (question: PackageConfirmation) => {
     expect(question.defaultChoice).toBe("cancel");
     expect(question.warning).toMatch(/shared/);
-    expect(question.fingerprint).toMatchObject({ filename: "/fixture.py", pid: 123, manager: "fake", version: "0.25.0" });
+    expect(question.fingerprint).toMatchObject({ filename: "/fixture.py", pid: 123, manager: "fake", version: "0.26.0" });
     expect(question.fingerprint.executable.startsWith("/")).toBe(true);
     return true;
   });
@@ -143,7 +143,7 @@ test.each(["--no-config", "example --exclude-newer 0", "example -r requirements.
   expect(f.executeOnce).not.toHaveBeenCalled();
 });
 
-test.each([{ unavailable: true }, { version: "0.26.0" }, { missing_method: true }])("capability/version failures precede confirmation and mutation: %j", async config => {
+test.each([{ unavailable: true }, { version: "0.27.0" }, { missing_method: true }])("capability/version failures precede confirmation and mutation: %j", async config => {
   const f = fixture(); Object.assign(f.config, config);
   const confirm = vi.fn(async () => true);
   await expect(f.client.mutate("install", "example", confirm)).rejects.toThrow(/unavailable/);
@@ -154,7 +154,7 @@ test.each([{ unavailable: true }, { version: "0.26.0" }, { missing_method: true 
 test.each(["pid", "filename", "version", "missing_method"])("fingerprint %s changed during confirmation fails before mutation", async key => {
   const f = fixture();
   await expect(f.client.mutate("upgrade", "example", async () => {
-    f.config[key] = { pid: 456, filename: "/other.py", version: "0.26.0", missing_method: true }[key];
+    f.config[key] = { pid: 456, filename: "/other.py", version: "0.27.0", missing_method: true }[key];
     return true;
   })).rejects.toThrow(/changed/);
   expect(f.calls.some(c => c[0] === "install")).toBe(false);
