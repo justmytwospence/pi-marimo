@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.0
 
 - **Breaking:** requires marimo 0.26 or later. Pi finds, watches and runs notebooks through marimo's host API: token-protected servers are followed too, kernels Pi starts keep running after Pi exits, and widget values a browser set before Pi connected are not shown until they change.
 - Pi's agent attachment asks marimo for attachment and custom events only (`kinds`, marimo 0.26), instead of every notebook event.
