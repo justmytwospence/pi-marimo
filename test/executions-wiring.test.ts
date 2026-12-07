@@ -1,6 +1,9 @@
 // Standalone adapter: native Pi messages + real execution host, no extensions,
 // sockets, marimo servers, Python kernels, browser, or companion event handlers.
 import { EventEmitter } from "node:events";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { afterEach, expect, test, vi } from "vitest";
@@ -639,6 +642,19 @@ test("selection requires engagement without selectors and full-path/url disambig
   await expect(x.manager.execute({ notebook: "/w/fit.py", code: "x" })).rejects.toThrow("url");
   const second = record(await x.manager.execute({ notebook: "/w/fit.py", url: "http://127.0.0.1:2800", code: "x", yield_ms: 0 }));
   expect(second.target.sessionId).toBe("other-server");
+});
+
+test("a notebook path through a symlink selects the notebook by its canonical path", () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pm-link-")));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "real"));
+  writeFileSync(join(dir, "real", "nb.py"), "");
+  symlinkSync(join(dir, "real"), join(dir, "link"));
+  const x = setup();
+  x.followed.splice(0, 1, notebook(join(dir, "real", "nb.py")));
+  x.start();
+  x.manager.update(x.followed);
+  expect(x.manager.resolveNotebook({ notebook: join(dir, "link", "nb.py") })).toBe(x.followed[0]);
 });
 
 test("ambiguous filenames do not match arbitrary path suffixes", async () => {

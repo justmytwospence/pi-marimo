@@ -1038,8 +1038,9 @@ export default function piMarimo(pi: ExtensionAPI): void {
       return undefined; // Followed already (or ambiguous: the tool says so).
     } catch { /* not followed: open it */ }
     const abs = resolve(cwd, notebook);
+    const real = await realpath(abs).catch(() => abs);
     const bare = basename(notebook) === notebook;
-    const waiting = watcher.waiting().filter((w) => (!url || sameServer(url, w.url)) && (w.path === abs || w.canonicalPath === abs || (bare && basename(w.path) === notebook)));
+    const waiting = watcher.waiting().filter((w) => (!url || sameServer(url, w.url)) && (w.path === abs || w.canonicalPath === abs || w.canonicalPath === real || (bare && basename(w.path) === notebook)));
     if (waiting.length > 1) return `marimo: several servers wait for ${notebook} (${waiting.map((w) => `${w.path} at ${w.url}`).join(", ")}); pass its full path or url`;
     try {
       if (waiting.length === 1) {

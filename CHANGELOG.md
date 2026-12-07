@@ -3,6 +3,7 @@
 ## Unreleased
 
 - After an upgrade, `/reload` now picks up the new release's Python execution: the process-wide execution host survived reloads with the old release's code, so a Pi started before 0.12 kept calling `marimo pair execute --session host-nb-…`, which marimo 0.26 rejects with "No notebook host-nb-…". An idle host from another load is replaced at session start; a busy one is kept until it is idle.
+- `marimo_execute` and `marimo_cells` accept a notebook path through a symlink (such as macOS `/tmp`), matching it by its canonical path.
 
 ## 0.13.0
 

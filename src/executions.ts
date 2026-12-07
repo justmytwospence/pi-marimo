@@ -1,6 +1,7 @@
 // Pi-facing execution ownership and delivery. The process host owns CLI clients;
 // this adapter can be discarded on reload without interrupting their Python.
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -428,7 +429,10 @@ export class ExecutionSession {
     if (selector.notebook) {
       const requested = selector.notebook;
       const absolute = this.ctx ? resolve(this.ctx.cwd, requested) : requested;
-      matches = connected.filter(f => f.canonicalPath === requested || f.attachment.path === requested || f.canonicalPath === absolute || f.attachment.path === absolute);
+      // A path through a symlink (macOS /tmp is /private/tmp) names the notebook by its canonical path.
+      let real = absolute;
+      try { real = realpathSync(absolute); } catch { /* not on disk: compare as given */ }
+      matches = connected.filter(f => [requested, absolute, real].some(p => f.canonicalPath === p || f.attachment.path === p));
       if (!matches.length && basename(requested) === requested) matches = connected.filter(f => basename(f.attachment.path) === requested || basename(f.canonicalPath ?? "") === requested);
     } else matches = connected.filter(f => f.engaged);
     if (matches.length === 1) return matches[0]!;
