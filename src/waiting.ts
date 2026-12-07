@@ -9,8 +9,8 @@ import { basename } from "./core/io.ts";
 import { shortWhere, statusText } from "./core/render.ts";
 import type { Waiting } from "./core/watcher.ts";
 
-/** Where a waiting notebook opens: the server's home page serves its one notebook. */
-export const waitingUrl = (w: Pick<Waiting, "url">): string => `${w.url}/`;
+/** Where a waiting notebook opens: the server's editor on its file. */
+export const waitingUrl = (w: Pick<Waiting, "url" | "path">): string => `${w.url}/?file=${encodeURIComponent(w.path)}`;
 
 /** The footer line of a waiting notebook; its name links to the notebook where the terminal shows links. */
 export function waitingStatus(w: Waiting, links = getCapabilities().hyperlinks): string {

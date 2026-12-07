@@ -8,11 +8,8 @@ import { ExecutionWaveObserver, type WaveSnapshot } from "./execution-observer.t
 import type { ShownMark } from "./novelty.ts";
 import { sameServer } from "./touch.ts";
 
-/**
- * `pairSessionId`, when set, is what the CLI's `--session` gets (marimo 0.25.2+); `sessionId` stays the identity.
- * `notebookId` (host-capable marimo, 0.26+) is selected with `--notebook` when the CLI has it.
- */
-export interface ExecutionTarget { url: string; path: string; canonicalPath: string; sessionId: string; pairSessionId?: string; notebookId?: string }
+/** `notebookId` is what the CLI's `--notebook` gets; `runtimeId` names the kernel, so a restart is another target. */
+export interface ExecutionTarget { url: string; path: string; canonicalPath: string; sessionId: string; notebookId: string; runtimeId: string }
 export interface ExecutionOwner { sessionId: string; anchorId: string }
 export type ExecutionState = "starting" | "running" | "reconnecting" | "succeeded" | "failed" | "interrupted" | "unknown";
 export interface ExecutionRecord {
@@ -89,7 +86,7 @@ export function isExecutionTerminal(state: ExecutionState): boolean {
 }
 /** Exact observer target. Native exclusivity deliberately ignores captured session IDs. */
 export function executionTargetKey(target: ExecutionTarget): string {
-  return JSON.stringify([serverKey(target.url), target.canonicalPath, target.sessionId, target.pairSessionId]);
+  return JSON.stringify([serverKey(target.url), target.canonicalPath, target.sessionId, target.runtimeId]);
 }
 function serverKey(url: string): string {
   return url.replace(/\/+$/, "").replace("://localhost", "://127.0.0.1").replace("://[::1]", "://127.0.0.1");
@@ -153,14 +150,11 @@ function boundedEvidence(values: string[]): string[] {
   return tail.text ? tail.text.split("\n") : [];
 }
 
-/** What the configured `marimo pair execute` supports beyond the required flags. */
-interface CliSupport { notebook: boolean }
-
 const hasFlag = (help: string, flag: string): boolean => new RegExp(`${flag}(?=[\\s=,]|$)`, "u").test(help);
 
-function copyTarget({ url, path, canonicalPath, sessionId, pairSessionId, notebookId }: ExecutionTarget): ExecutionTarget {
-  // The stable pair selector and the notebook ID are public IDs, not authentication tokens.
-  return { url, path, canonicalPath, sessionId, ...(typeof pairSessionId === "string" && pairSessionId ? { pairSessionId } : {}), ...(typeof notebookId === "string" && notebookId ? { notebookId } : {}) };
+function copyTarget({ url, path, canonicalPath, sessionId, notebookId, runtimeId }: ExecutionTarget): ExecutionTarget {
+  // The notebook and runtime IDs are public IDs, not authentication tokens.
+  return { url, path, canonicalPath, sessionId, notebookId, runtimeId };
 }
 
 /** Explicit whitelist also protects persisted snapshots from accidentally retaining code or credentials. */
@@ -207,7 +201,7 @@ export class ExecutionHost {
   private readonly policies = new Map<string, Policy>();
   private readonly listeners = new Map<string, Set<() => void>>();
   private readonly waits = new Set<() => void>();
-  private readonly probes = new Map<string, Promise<CliSupport>>();
+  private readonly probes = new Map<string, Promise<void>>();
   private readonly probeChildren = new Set<ChildProcess>();
   private readonly stopProbes = new Map<ChildProcess, () => void>();
   private readonly children = new Set<ChildProcess>();
@@ -441,10 +435,6 @@ export class ExecutionHost {
     }
   }
 
-  needsKernel(url: string, path?: string): boolean {
-    return [...this.records.values()].some(({ record, child }) => (!isExecutionTerminal(record.state) || !!child) && sameServer(record.target.url, url)
-      && (!path || record.target.path === path || record.target.canonicalPath === path));
-  }
   activity(sessionId: string, target: ExecutionTarget): ExecutionActivity {
     const records = [...this.records.values()].reverse().map((e) => e.record)
       .filter((r) => r.owner.sessionId === sessionId && sameNotebook(r.target, target)).sort((a, b) => b.startedAt - a.startedAt);
@@ -551,7 +541,7 @@ export class ExecutionHost {
   private async launch(entry: Entry, spec: ExecutionStartSpec): Promise<void> {
     try {
       if (this.disposed) return;
-      const cli = await this.probe(spec.command, spec.cwd);
+      await this.probe(spec.command, spec.cwd);
       if (this.disposed || isExecutionTerminal(entry.record.state)) return;
       if (spec.isCurrent && !spec.isCurrent()) throw new Error("Notebook target changed or kernel is busy. Nothing was submitted.");
       if (this.nativeBusy(spec.target, spec.id)) throw new Error(BUSY);
@@ -564,10 +554,7 @@ export class ExecutionHost {
       } catch { /* CLI remains authoritative if read-only evidence cannot attach. */ }
       if (spec.isCurrent && !spec.isCurrent()) throw new Error("Notebook target changed or kernel is busy. Nothing was submitted.");
       const [bin, ...prefix] = spec.command;
-      // marimo 0.26 resolves --session through its notebook catalog and fails when a directory scan was cut
-      // short ("project is partial"); --notebook names the catalog entry directly.
-      const selector = spec.target.notebookId && cli.notebook ? ["--notebook", spec.target.notebookId] : ["--session", spec.target.pairSessionId ?? spec.target.sessionId];
-      const child = this.spawn(bin!, [...prefix, "pair", "execute", "--url", spec.target.url, ...selector, "--code-file", "-", "--stream"],
+      const child = this.spawn(bin!, [...prefix, "pair", "execute", "--url", spec.target.url, "--notebook", spec.target.notebookId, "--code-file", "-", "--stream"],
         { cwd: spec.cwd, shell: false, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"] });
       entry.child = child;
       this.children.add(child);
@@ -617,11 +604,11 @@ export class ExecutionHost {
     }
   }
 
-  private probe(command: string[], cwd: string): Promise<CliSupport> {
+  private probe(command: string[], cwd: string): Promise<void> {
     const key = JSON.stringify([command, cwd]);
     const cached = this.probes.get(key);
     if (cached) return cached;
-    const promise = new Promise<CliSupport>((resolve, reject) => {
+    const promise = new Promise<void>((resolve, reject) => {
       let child: ChildProcess;
       try { child = this.spawn(command[0]!, [...command.slice(1), "pair", "execute", "--help"], { cwd, shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] }); }
       catch (error) { reject(error); return; }
@@ -635,7 +622,7 @@ export class ExecutionHost {
         settled = true;
         clearTimeout(timer);
         this.stopProbes.delete(child);
-        if (error) reject(error); else resolve({ notebook: hasFlag(output.text, "--notebook") });
+        if (error) reject(error); else resolve();
       };
       const timer = setTimeout(() => {
         this.terminate(child, "SIGKILL");
@@ -648,9 +635,9 @@ export class ExecutionHost {
       child.once("close", (code, signal) => {
         this.probeChildren.delete(child);
         output.end();
-        const flags = ["--url", "--session", "--code-file", "--stream"];
+        const flags = ["--url", "--notebook", "--code-file", "--stream"];
         done(code === 0 && !signal && flags.every((flag) => hasFlag(output.text, flag)) ? undefined
-          : new Error("Official marimo pair execute CLI lacks required --url, --session, --code-file - and --stream support; configure execution.command."));
+          : new Error("Official marimo pair execute CLI lacks required --url, --notebook, --code-file - and --stream support (marimo 0.26 or later); configure execution.command."));
       });
     });
     this.probes.set(key, promise);
@@ -669,7 +656,7 @@ export class ExecutionHost {
     } else if (existing) return existing;
     // Install the pool before start: fake observers and replay may call back synchronously.
     const pool: Pool = { target: copyTarget(target), observer: undefined!, records: new Set(), policies: existing?.policies ?? new Set(), waiters: new Set(), snapshot: { connection: "connecting" }, represented: new Map() };
-    const observer = this.observerFactory({ target: { url: target.url, path: target.path, sessionId: target.sessionId, pairSessionId: target.pairSessionId }, now: this.now, id: this.id,
+    const observer = this.observerFactory({ target: { url: target.url, path: target.path, sessionId: target.sessionId, notebookId: target.notebookId, runtimeId: target.runtimeId }, now: this.now, id: this.id,
       seedBusyCells: [...seedBusyCells], onChange: (snapshot) => { if (this.pools.get(key) === pool) this.onWave(key, snapshot); } });
     pool.observer = observer;
     this.pools.set(key, pool);

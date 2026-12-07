@@ -1,17 +1,22 @@
-// Interrupting and running cells in a notebook's kernel, and setting its widgets, as the browser's
-// buttons and controls do: POST /api/kernel/interrupt, /run, /set_ui_element_value and
-// /set_model_value for the session. marimo checks a server token on every API call (it is in the
-// page marimo serves, `data-token="..."`) besides the access token of a protected server.
+// Acting on a notebook's kernel. Runs, interrupts and starting a kernel use marimo's host API
+// (bearer token from the host record). Setting widgets, anywidget messages and UI function calls have
+// no host operation in marimo 0.26 and go to /api/kernel/set_ui_element_value, /set_model_value and
+// /function_call as the browser sends them: with `Marimo-Session-Id` naming a session or consumer
+// (`host-<notebook id>` is the host's own), the server token that marimo checks on every API call (it
+// is in the page marimo serves, `data-token="..."`) and, on a protected server, the access token.
 import { randomUUID } from "node:crypto";
 import { type HostRecord, findHost } from "./hosts.ts";
-import { authHeaders } from "./registry.ts";
 import { htmlToText } from "./output.ts";
 import { SseParser } from "./sse.ts";
 
 type Fetch = (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
 
-/** A notebook session on a server; `notebookId` (marimo main) lets run and interrupt use the host API. */
-export interface KernelTarget { url: string; sessionId: string; notebookId?: string }
+export function authHeaders(token?: string): Record<string, string> {
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+/** A notebook on a server, as the host API names it. */
+export interface KernelTarget { url: string; notebookId: string }
 type HostLookup = (url: string) => Promise<HostRecord | undefined>;
 
 const serverTokens = new Map<string, string>();
@@ -47,10 +52,10 @@ export async function kernelPost(target: { url: string; sessionId: string }, end
   if (!res.ok) throw new Error(`marimo answered ${res.status}`);
 }
 
-/** POSTs to marimo's host API (bearer token, idempotency key); never retried. */
-export async function hostPost(host: HostRecord, path: string, body: unknown, fetchImpl: Fetch = fetch as unknown as Fetch): Promise<void> {
+/** Sends a request to marimo's host API (bearer token, idempotency key); never retried. */
+export async function hostRequest(host: HostRecord, method: "POST" | "PUT", path: string, body: unknown, fetchImpl: Fetch = fetch as unknown as Fetch): Promise<void> {
   const res = await fetchImpl(`${host.url}${path}`, {
-    method: "POST",
+    method,
     signal: AbortSignal.timeout(15_000),
     headers: { Authorization: `Bearer ${host.token}`, "Idempotency-Key": randomUUID(), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -58,18 +63,27 @@ export async function hostPost(host: HostRecord, path: string, body: unknown, fe
   if (!res.ok) throw new Error(`marimo answered ${res.status}`);
 }
 
-/** Stops whatever the session's kernel runs (the running cell; the queue behind it is dropped). */
-export async function interruptKernel(target: KernelTarget, token?: string, fetchImpl: Fetch = fetch as unknown as Fetch, hosts: HostLookup = findHost): Promise<void> {
-  const host = target.notebookId ? await hosts(target.url) : undefined;
-  if (host) return hostPost(host, `/notebooks/${encodeURIComponent(target.notebookId!)}/runtime/interrupt`, undefined, fetchImpl);
-  return kernelPost(target, "interrupt", {}, token, fetchImpl);
+const NO_HOST = "No marimo host record for this server";
+
+async function hostFor(target: KernelTarget, hosts: HostLookup): Promise<HostRecord> {
+  const host = await hosts(target.url);
+  if (!host) throw new Error(NO_HOST);
+  return host;
 }
 
-/** Runs cells as the browser's run button does (marimo main: the host API runs them by id). */
-export async function runCells(target: KernelTarget, cells: Array<{ id: string; code: string }>, token?: string, fetchImpl: Fetch = fetch as unknown as Fetch, hosts: HostLookup = findHost): Promise<void> {
-  const host = target.notebookId ? await hosts(target.url) : undefined;
-  if (host) return hostPost(host, `/notebooks/${encodeURIComponent(target.notebookId!)}/runtime/runs`, { cells: cells.map((c) => ({ id: c.id })) }, fetchImpl);
-  return kernelPost(target, "run", { cellIds: cells.map((c) => c.id), codes: cells.map((c) => c.code) }, token, fetchImpl);
+/** Stops whatever the notebook's kernel runs (the running cell; the queue behind it is dropped). */
+export async function interruptKernel(target: KernelTarget, fetchImpl: Fetch = fetch as unknown as Fetch, hosts: HostLookup = findHost): Promise<void> {
+  return hostRequest(await hostFor(target, hosts), "POST", `/notebooks/${encodeURIComponent(target.notebookId)}/runtime/interrupt`, undefined, fetchImpl);
+}
+
+/** Runs cells by id, as the browser's run button does. */
+export async function runCells(target: KernelTarget, cells: Array<{ id: string }>, fetchImpl: Fetch = fetch as unknown as Fetch, hosts: HostLookup = findHost): Promise<void> {
+  return hostRequest(await hostFor(target, hosts), "POST", `/notebooks/${encodeURIComponent(target.notebookId)}/runtime/runs`, { cells: cells.map((c) => ({ id: c.id })) }, fetchImpl);
+}
+
+/** Starts the notebook's kernel without a browser; cells wait until something runs them. */
+export async function startRuntime(target: KernelTarget, fetchImpl: Fetch = fetch as unknown as Fetch, hosts: HostLookup = findHost): Promise<void> {
+  return hostRequest(await hostFor(target, hosts), "PUT", `/notebooks/${encodeURIComponent(target.notebookId)}/runtime`, {}, fetchImpl);
 }
 
 /** Sets widgets (by object id) as moving them in the browser does; the cells that read them rerun. */
@@ -84,7 +98,8 @@ export function setModelValue(target: { url: string; sessionId: string }, modelI
 
 // --- scratchpad ---------------------------------------------------------------------------------
 // Python run in a notebook's kernel without touching its cells: marimo's scratchpad, through the same
-// endpoint `marimo pair execute` uses (POST /api/kernel/execute). Cancelling the request interrupts the kernel.
+// endpoint `marimo pair execute` uses (POST /api/kernel/execute, with the host bearer and the notebook id
+// as the stable session id). Cancelling the request interrupts the kernel.
 
 export interface ScratchEvent {
   stream: "stdout" | "stderr";
@@ -98,17 +113,14 @@ export interface ScratchResult {
 
 type StreamFetch = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; body: AsyncIterable<Uint8Array> | null; text(): Promise<string> }>;
 
-export async function runScratch(target: { url: string; sessionId: string }, code: string, token: string | undefined, onEvent: (e: ScratchEvent) => void, signal?: AbortSignal, fetchImpl: StreamFetch = fetch as unknown as StreamFetch): Promise<ScratchResult> {
-  const post = async (fresh: boolean) =>
-    fetchImpl(`${target.url}/api/kernel/execute`, {
-      method: "POST",
-      headers: { ...(await kernelHeaders(target, token, fetchImpl as never, fresh)), Accept: "text/event-stream" },
-      body: JSON.stringify({ code }),
-      ...(signal ? { signal } : {}),
-    });
-  let res = await post(false);
-  // A restarted server has a new token.
-  if (res.status === 401 || res.status === 403) res = await post(true);
+export async function runScratch(target: KernelTarget, code: string, onEvent: (e: ScratchEvent) => void, signal?: AbortSignal, fetchImpl: StreamFetch = fetch as unknown as StreamFetch, hosts: HostLookup = findHost): Promise<ScratchResult> {
+  const host = await hostFor(target, hosts);
+  const res = await fetchImpl(`${target.url}/api/kernel/execute`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${host.token}`, "Marimo-Stable-Session-Id": target.notebookId, "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify({ code }),
+    ...(signal ? { signal } : {}),
+  });
   if (!res.ok || !res.body) throw new Error(`marimo answered ${res.status}`);
   const parser = new SseParser();
   const decoder = new TextDecoder();

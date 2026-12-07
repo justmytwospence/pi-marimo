@@ -79,7 +79,7 @@ function fixture() {
   const calls: unknown[][] = [];
   const scripts: string[] = [];
   let transportFailure = false;
-  const executeOnce: ScratchExecute = vi.fn(async (_target, code, _token, event) => {
+  const executeOnce: ScratchExecute = vi.fn(async (_target, code, event) => {
     scripts.push(code);
     const output = execFileSync("python3", ["-c", `import json\nCONFIG = ${pythonJson(config)}\nSCRIPT = ${pythonJson(code)}\n${fakeHarness}`], { encoding: "utf8" });
     let success = true;
@@ -92,7 +92,7 @@ function fixture() {
     return { success };
   });
   const options: PackageClientOptions = {
-    target: { url: "http://fixture", sessionId: "session" }, filename: "/fixture.py", notebook,
+    target: { url: "http://fixture", sessionId: "session", notebookId: "nb" }, filename: "/fixture.py", notebook,
     isCurrent: () => true, isConnected: () => true, executeOnce, reconcile: vi.fn(),
   };
   return { notebook, config, calls, scripts, executeOnce, options, client: new PackageClient(options), failTransport: () => { transportFailure = true; } };

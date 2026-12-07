@@ -1,39 +1,23 @@
-// Servers that run but have their notebook open in no browser: found through the server's file
-// listing, scoped like followed notebooks, shown in the footer as a `not open` line whose name is
-// an OSC 8 link to the notebook, and opened with /marimo open.
-import { afterEach, describe, expect, test, vi } from "vitest";
-import type { Cancellable, Io, StreamEnd } from "../src/core/io.js";
-import { waitingNotebook } from "../src/core/registry.js";
+// Notebooks of running servers that have no kernel yet: found in the servers' host catalogs, scoped like
+// followed notebooks, shown in the footer as a `not open` line whose name is an OSC 8 link to the
+// notebook, and opened with /marimo open.
+import { afterEach, describe, expect, test } from "vitest";
 import { MarimoWatcher, type Mode } from "../src/core/watcher.js";
 import { waitingStatus, waitingUrl } from "../src/waiting.js";
+import { type FakeNotebook, FakeMarimo } from "./fake-host.js";
 
-type Server = { port: number; sessions?: Record<string, { path: string }>; files?: unknown[]; base?: string };
-
-/** A fake marimo host: the registry's servers, their sessions, and what their home page lists. */
-const hosted = vi.hoisted(() => ({ servers: [] as Server[], posts: [] as string[] }));
-
-function fakeIo(): Io {
-  const find = (url: string) => hosted.servers.find((s) => url.startsWith(`http://127.0.0.1:${s.port}${s.base ?? ""}/api/`));
-  return {
-    registryEntries: async () => hosted.servers.map((s) => ({ port: s.port, host: "127.0.0.1", base_url: s.base ?? "" })),
-    getJson: async (url: string) => (url.endsWith("/api/sessions") ? find(url)?.sessions ?? {} : undefined),
-    postJson: async (url: string) => {
-      hosted.posts.push(url);
-      const files = find(url)?.files;
-      return files ? { root: "", files, hasMore: false } : undefined;
-    },
-    stream: (): Cancellable<StreamEnd> => ({ done: new Promise(() => undefined), cancel: () => undefined }),
-    realpath: async (p: string) => p,
-    sleep(ms: number): Cancellable<void> {
-      let t: ReturnType<typeof setTimeout> | undefined;
-      let wake!: () => void;
-      const done = new Promise<void>((r) => { wake = r; t = setTimeout(r, ms); });
-      return { done, cancel: () => { clearTimeout(t); wake(); } };
-    },
-  };
+const watchers: MarimoWatcher[] = [];
+async function watch(fake: FakeMarimo, mode: Mode, cwd = "/w"): Promise<MarimoWatcher> {
+  const w = new MarimoWatcher({ io: fake.io(), findHosts: fake.hosts, cwd, pollMs: 50, onChange: () => undefined });
+  w.mode = mode;
+  watchers.push(w);
+  w.start();
+  await w.settle(2000);
+  return w;
 }
-
-const file = (path: string, extra: object = {}) => ({ id: path, path, name: path, isDirectory: false, isMarimoFile: true, children: [], ...extra });
+afterEach(async () => {
+  await Promise.all(watchers.splice(0).map((w) => w.stop()));
+});
 
 async function until(cond: () => boolean, ms = 3000): Promise<void> {
   const end = Date.now() + ms;
@@ -43,105 +27,73 @@ async function until(cond: () => boolean, ms = 3000): Promise<void> {
   }
 }
 
-const watchers: MarimoWatcher[] = [];
-async function watch(mode: Mode, cwd = "/w"): Promise<MarimoWatcher> {
-  const w = new MarimoWatcher({ io: fakeIo(), cwd, pollMs: 50, onChange: () => undefined });
-  w.mode = mode;
-  watchers.push(w);
-  w.start();
-  await w.settle(2000);
-  return w;
-}
-afterEach(async () => {
-  hosted.servers = [];
-  hosted.posts = [];
-  await Promise.all(watchers.splice(0).map((w) => w.stop()));
-});
-
-describe("waitingNotebook", () => {
-  test("names the one file a server lists", async () => {
-    hosted.servers = [{ port: 2718, files: [file("/w/nb.py")] }];
-    expect(await waitingNotebook(fakeIo(), "http://127.0.0.1:2718")).toEqual({ url: "http://127.0.0.1:2718", path: "/w/nb.py" });
-  });
-
-  test("sends marimo's server token from the page, as marimo 0.25 requires", async () => {
-    const sent: Array<Record<string, string>> = [];
-    const io = {
-      ...fakeIo(),
-      getText: async (url: string) => (url === "http://127.0.0.1:2718/" ? '<html><marimo-server-token data-token="tok42"></html>' : undefined),
-      postJson: async (_url: string, headers: Record<string, string>) => {
-        sent.push(headers);
-        return headers["Marimo-Server-Token"] === "tok42" ? { files: [file("/w/nb.py")] } : { error: "Missing server token" };
-      },
-    };
-    expect(await waitingNotebook(io, "http://127.0.0.1:2718", "secret")).toEqual({ url: "http://127.0.0.1:2718", path: "/w/nb.py" });
-    expect(sent[0]).toEqual({ Authorization: "Bearer secret", "Marimo-Server-Token": "tok42" });
-  });
-
-  test("a directory, several files, a non-notebook, a failure or a host without POST name nothing", async () => {
-    const io = fakeIo();
-    hosted.servers = [
-      { port: 1, files: [file("/w/a.py"), file("/w/b.py")] },
-      { port: 2, files: [file("/w/dir", { isDirectory: true })] },
-      { port: 3, files: [file("/w/x.py", { isMarimoFile: false })] },
-      { port: 4 },
-    ];
-    for (const port of [1, 2, 3, 4]) expect(await waitingNotebook(io, `http://127.0.0.1:${port}`)).toBeUndefined();
-    const { postJson: _postJson, ...noPost } = io;
-    expect(await waitingNotebook(noPost, "http://127.0.0.1:1")).toBeUndefined();
-  });
-});
+const idle = (id: string, path: string): FakeNotebook => ({ id, path });
+const url = (port: number) => `http://127.0.0.1:${port}`;
 
 describe("the watcher's waiting servers", () => {
-  test("auto: idle servers serving a notebook under the cwd, in file order; not other directories, hidden ones, or servers with a session", async () => {
-    hosted.servers = [
-      { port: 2719, files: [file("/w/b.py")] },
-      { port: 2718, files: [file("/w/a.py")] },
-      { port: 2720, files: [file("/elsewhere/c.py")] },
-      { port: 2721, files: [file("/w/.worktrees/x/d.py")] },
-      { port: 2722, files: [file("/w/e.py")], sessions: { s1: { path: "/w/e.py" } } },
-    ];
-    const w = await watch({ kind: "auto" });
+  test("auto: a server started on one notebook under the cwd waits, in file order; not other directories, hidden ones, or notebooks with a kernel", async () => {
+    const fake = new FakeMarimo({ root: "/" }, {
+      [url(2719)]: [idle("nb-b", "/w/b.py")],
+      [url(2718)]: [idle("nb-a", "/w/a.py")],
+      [url(2720)]: [idle("nb-c", "/elsewhere/c.py")],
+      [url(2721)]: [idle("nb-d", "/w/.worktrees/x/d.py")],
+      [url(2722)]: [{ id: "nb-e", path: "/w/e.py", runtime: "rt-e" }],
+    });
+    const w = await watch(fake, { kind: "auto" });
     await until(() => w.waiting().length === 2);
-    expect(w.waiting().map((x) => [x.url, x.path])).toEqual([["http://127.0.0.1:2718", "/w/a.py"], ["http://127.0.0.1:2719", "/w/b.py"]]);
-    // The open notebook is followed, not waiting.
+    expect(w.waiting().map((x) => [x.url, x.path, x.notebookId])).toEqual([[url(2718), "/w/a.py", "nb-a"], [url(2719), "/w/b.py", "nb-b"]]);
+    // The notebook with a kernel is followed, not waiting.
     expect(w.followed().map((f) => f.attachment.path)).toEqual(["/w/e.py"]);
   });
 
-  test("an idle server is asked which notebook it serves once, not on every poll", async () => {
-    hosted.servers = [{ port: 2718, files: [file("/w/a.py")] }, { port: 2719, files: [file("/w/x.py"), file("/w/y.py")] }];
-    const w = await watch({ kind: "auto" });
-    await until(() => w.waiting().length === 1);
-    await new Promise((r) => setTimeout(r, 300));
-    // Several polls later: one question each (the one naming no single notebook waits a minute to be asked again).
-    expect(hosted.posts.filter((u) => u.includes(":2718/")).length).toBe(1);
-    expect(hosted.posts.filter((u) => u.includes(":2719/")).length).toBe(1);
+  test("a directory server's notebooks wait only when pinned or opened by this session", async () => {
+    const fake = new FakeMarimo({ root: "/w" }, { [url(2718)]: [idle("nb-x", "/w/x.py"), idle("nb-y", "/w/y.py")] });
+    const auto = await watch(fake, { kind: "auto" });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(auto.waiting()).toEqual([]);
+    auto.include(["/w/y.py"]);
+    await until(() => auto.waiting().length === 1);
+    expect(auto.waiting()[0]).toMatchObject({ path: "/w/y.py", notebookId: "nb-y" });
+    const pinned = await watch(fake, { kind: "pinned", paths: ["/w/x.py"] });
+    await until(() => pinned.waiting().length === 1);
+    expect(pinned.waiting()[0]).toMatchObject({ path: "/w/x.py", pinned: "/w/x.py" });
   });
 
-  test("pinned: only the pinned notebook; off: none; a notebook opened in a browser stops waiting", async () => {
-    hosted.servers = [{ port: 2718, files: [file("/w/a.py")] }, { port: 2719, files: [file("/w/b.py")] }];
-    const w = await watch({ kind: "pinned", paths: ["/w/b.py"] });
+  test("pinned: only the pinned notebook; off: none; a notebook that gets a kernel stops waiting", async () => {
+    const fake = new FakeMarimo({ root: "/" }, { [url(2718)]: [idle("nb-a", "/w/a.py")], [url(2719)]: [idle("nb-b", "/w/b.py")] });
+    const w = await watch(fake, { kind: "pinned", paths: ["/w/b.py"] });
     await until(() => w.waiting().length === 1);
     expect(w.waiting()[0]).toMatchObject({ path: "/w/b.py", pinned: "/w/b.py" });
     w.setMode({ kind: "off" });
     await until(() => w.waiting().length === 0);
     w.setMode({ kind: "auto" });
     await until(() => w.waiting().length === 2);
-    hosted.servers[0]!.sessions = { s1: { path: "/w/a.py" } };
-    w.refresh();
+    fake.setRuntime(url(2718), "nb-a", "rt-a");
     await until(() => w.waiting().length === 1);
     expect(w.waiting()[0]!.path).toBe("/w/b.py");
+    await until(() => w.followed().length === 1);
+    expect(w.followed()[0]!.attachment.path).toBe("/w/a.py");
+  });
+
+  test("a notebook whose kernel is starting is neither waiting nor followed until it is ready", async () => {
+    const fake = new FakeMarimo({ root: "/" }, { [url(2718)]: [{ id: "nb-a", path: "/w/a.py", runtime: "rt-a", status: "starting" }] });
+    const w = await watch(fake, { kind: "auto" });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(w.waiting()).toEqual([]);
+    expect(w.followed()).toEqual([]);
+    fake.setRuntime(url(2718), "nb-a", "rt-a", "ready");
+    await until(() => w.followed().length === 1);
   });
 });
 
 describe("the footer line", () => {
-  const w = { url: "http://127.0.0.1:2718", path: "/w/nb.py", canonicalPath: "/w/nb.py" };
+  const w = { url: "http://127.0.0.1:2718", path: "/w/nb.py", canonicalPath: "/w/nb.py", notebookId: "nb-1" };
 
-  test("keeps the status shape and links the notebook's name to the server", () => {
+  test("keeps the status shape and links the notebook's name to its editor", () => {
     const linked = waitingStatus(w, true);
-    expect(linked).toBe("marimo: \x1b]8;;http://127.0.0.1:2718/\x1b\\nb.py\x1b]8;;\x1b\\ · :2718 · not open");
+    expect(linked).toBe("marimo: \x1b]8;;http://127.0.0.1:2718/?file=%2Fw%2Fnb.py\x1b\\nb.py\x1b]8;;\x1b\\ · :2718 · not open");
     // Without links the text is the plain shape pi-status-footer and other footers parse.
     expect(waitingStatus(w, false)).toBe("marimo: nb.py · :2718 · not open");
-    expect(waitingUrl(w)).toBe("http://127.0.0.1:2718/");
+    expect(waitingUrl(w)).toBe("http://127.0.0.1:2718/?file=%2Fw%2Fnb.py");
   });
 });

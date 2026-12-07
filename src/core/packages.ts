@@ -109,7 +109,6 @@ export interface PackageClientOptions {
   isConnected: () => boolean;
   executeOnce: ScratchExecute;
   reconcile: () => void | Promise<void>;
-  token?: string;
   timeoutMs?: number;
 }
 
@@ -183,7 +182,7 @@ export class PackageClient {
       const execution = Promise.resolve().then(() => {
         this.check();
         if (controller.signal.aborted) throw new Error("Package request cancelled");
-        return this.options.executeOnce({ ...this.options.target }, script, this.options.token, event => {
+        return this.options.executeOnce({ ...this.options.target }, script, event => {
           if (controller.signal.aborted) return;
           if (event.stream === "stderr") { diagnostics.push(event.text.slice(-4000)); if (diagnostics.length > 20) diagnostics.shift(); }
           if (event.stream === "stdout") for (const line of event.text.split("\n")) if (line.startsWith(marker)) receipt = JSON.parse(line.slice(marker.length)) as T;

@@ -30,7 +30,7 @@ function fixture() {
   notebook.apply("kernel-ready", { cell_ids: data.map(d => d.id), names: data.map(d => d.name), codes: data.map(d => d.code) });
   notebook.apply("variables", { variables: [{ name: "seed", declared_by: ["seedId"], used_by: ["outputId"] }, { name: "offset", used_by: ["outputId"] }] });
   notebook.cells.get("outputId")!.stale = true;
-  const followed: Followed = { attachment: { url: "http://localhost:2718", path: notebookPath, sessionId: "consumer", pairSessionId: "kernel1" }, notebook, connection: "connected", current: true, touchedAt: 0 };
+  const followed: Followed = { attachment: { url: "http://localhost:2718", path: notebookPath, sessionId: "consumer", notebookId: "nb-1", runtimeId: "kernel1" }, notebook, connection: "connected", current: true, touchedAt: 0 };
   const engage = vi.fn();
   const select = vi.fn(() => followed);
   const operations = new CellOperations({ select, followed: () => [followed], engage });
@@ -146,7 +146,7 @@ test("help is separate, verified and cached only for the captured kernel; mutati
   expect((await f.run({ ...applied, run: [], yield_ms: 0 })).details.sourceEffects).toEqual(effects);
   expect(f.calls[2]?.yield_ms).toBe(0);
   expect(f.calls).toHaveLength(3);
-  f.followed.attachment.pairSessionId = "kernel2";
+  f.followed.attachment.runtimeId = "kernel2";
   await f.run();
   expect(f.calls[3]?.code).toBe(CODE_MODE_HELP);
   f.operations.clearKernelInspections();
@@ -182,7 +182,7 @@ test("guard checks rewritten args and target after Pi hooks, not post hoc toolCa
   expect(f.launched.map(call => call.code)).toEqual([CODE_MODE_HELP]);
   f.options.before = undefined;
   f.options.onLaunch = (_p, guard) => {
-    const wrong = { ...f.followed.attachment, canonicalPath: notebookPath, pairSessionId: "redirected" };
+    const wrong = { ...f.followed.attachment, canonicalPath: notebookPath, runtimeId: "redirected" };
     expect(guard(wrong)).toBe(false);
   };
   expect(body(await f.run())).toContain("Confirmed source effects");

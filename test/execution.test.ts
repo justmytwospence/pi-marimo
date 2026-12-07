@@ -16,6 +16,7 @@ const owner: ExecutionOwner = { sessionId: "pi-session", anchorId: "task-anchor"
 const target: ExecutionTarget = {
   url: "http://127.0.0.1:2718", path: "/fake/notebook.py",
   canonicalPath: "/canonical/notebook.py", sessionId: "captured-kernel-session",
+  notebookId: "nb-1", runtimeId: "rt-1",
 };
 const owners = (anchorId: string): ExecutionOwner => ({ ...owner, anchorId });
 const targets = (name: string): ExecutionTarget => ({ ...target, path: `/fake/${name}.py`, canonicalPath: `/canonical/${name}.py` });
@@ -73,7 +74,7 @@ function runner(options: { help?: string; helpCode?: number; hang?: boolean } = 
     const child = new FakeChild();
     calls.push({ command, args: [...args], options: spawnOptions, child });
     if (args.at(-1) === "--help" && !options.hang) queueMicrotask(() => {
-      child.stdout.write(options.help ?? "--url URL --session SESSION --code-file - --stream\n");
+      child.stdout.write(options.help ?? "--url URL --notebook ID --code-file - --stream\n");
       child.close(options.helpCode ?? 0);
     });
     return child.asProcess();
@@ -141,7 +142,7 @@ describe("official CLI contract (Node fixture only)", () => {
     expect(spawn.mock.calls[0]).toEqual([process.execPath, [fixture, "pair", "execute", "--help"], {
       cwd, shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
     }]);
-    const argv = ["pair", "execute", "--url", target.url, "--session", target.sessionId, "--code-file", "-", "--stream"];
+    const argv = ["pair", "execute", "--url", target.url, "--notebook", target.notebookId, "--code-file", "-", "--stream"];
     expect(spawn.mock.calls[1]).toEqual([process.execPath, [fixture, ...argv], { cwd, shell: false, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"] }]);
     expect(JSON.parse(result!.stdout)).toEqual({ argv, source, cwd: process.cwd(), env: { PATH: process.env.PATH } });
     for (const [, args, options] of spawn.mock.calls) {
@@ -150,7 +151,7 @@ describe("official CLI contract (Node fixture only)", () => {
       expect(options.env).toBeUndefined(); // Node inherits the entire parent environment.
     }
     expect(observers).toHaveLength(1);
-    expect(observers[0]!.options.target).toEqual({ url: target.url, path: target.path, sessionId: target.sessionId });
+    expect(observers[0]!.options.target).toEqual({ url: target.url, path: target.path, sessionId: target.sessionId, notebookId: target.notebookId, runtimeId: target.runtimeId });
     expect(observers[0]!.stop).toHaveBeenCalledOnce();
   });
 
@@ -187,9 +188,9 @@ describe("official CLI contract (Node fixture only)", () => {
 
 describe("capability checks and dispatch", () => {
   test.each([
-    { help: "--url --session --code-file", helpCode: 0 },
-    { help: "--urlish --session-id --code-file --streaming", helpCode: 0 },
-    { help: "--url --session --code-file --stream", helpCode: 2 },
+    { help: "--url --notebook --code-file", helpCode: 0 },
+    { help: "--urlish --notebook-id --code-file --streaming", helpCode: 0 },
+    { help: "--url --notebook --code-file --stream", helpCode: 2 },
   ])("rejects missing, lookalike or unsuccessful capability help: %j", async options => {
     const native = runner(options);
     const { host, observerFactory } = setup({ spawn: native.spawn });
@@ -252,7 +253,7 @@ describe("capability checks and dispatch", () => {
     input.owner.anchorId = "mutated"; input.target.sessionId = "mutated";
     await flush();
     const call = native.executions()[0]!;
-    expect(call.args).toEqual([fixture, "pair", "execute", "--url", target.url, "--session", target.sessionId, "--code-file", "-", "--stream"]);
+    expect(call.args).toEqual([fixture, "pair", "execute", "--url", target.url, "--notebook", target.notebookId, "--code-file", "-", "--stream"]);
     expect(call.options.cwd).toBe(cwd);
     expect(call.child.source).toBe(spec().code);
     expect(host.get(owner, "exec-1").target).toEqual(target);
@@ -541,13 +542,13 @@ describe("bounded output, ownership and durable snapshots", () => {
 
   test("snapshot whitelist retains no source/command/cwd/env/token/child fields, including imported extras", async () => {
     const { host, native } = setup();
-    const selected = { ...target, pairSessionId: "sess-selector", token: "fixture-secret" };
+    const selected = { ...target, runtimeId: "rt-selector", token: "fixture-secret" };
     host.start(spec({ code: "private-do-not-persist-source", target: selected })); await flush();
     native.executions()[0]!.child.close();
     const saved = host.get(owner, "exec-1");
     const expectedKeys = ["version", "id", "owner", "target", "kind", "label", "state", "startedAt", "endedAt", "notification", "delivery", "detached", "exitCode", "signal", "stdout", "stderr", "stdoutOmittedBytes", "stderrOmittedBytes", "summary", "errors", "blocked"].sort();
     expect(Object.keys(saved).sort()).toEqual(expectedKeys);
-    expect(saved.target.pairSessionId).toBe("sess-selector");
+    expect(saved.target.runtimeId).toBe("rt-selector");
     expect(JSON.stringify(saved)).not.toMatch(/private-do-not-persist-source|fixture-secret/u);
     const poisoned = Object.assign(structuredClone(saved), {
       id: "imported", code: "private-source", source: "private-source", env: { MARIMO_TOKEN: "fixture-secret" },
@@ -559,8 +560,8 @@ describe("bounded output, ownership and durable snapshots", () => {
     const restored = host.get(owner, "imported");
     expect(Object.keys(restored).sort()).toEqual(expectedKeys);
     expect(Object.keys(restored.owner).sort()).toEqual(["anchorId", "sessionId"]);
-    expect(Object.keys(restored.target).sort()).toEqual(["canonicalPath", "pairSessionId", "path", "sessionId", "url"]);
-    expect(restored.target.pairSessionId).toBe("sess-selector");
+    expect(Object.keys(restored.target).sort()).toEqual(["canonicalPath", "notebookId", "path", "runtimeId", "sessionId", "url"]);
+    expect(restored.target.runtimeId).toBe("rt-selector");
     expect(JSON.stringify(restored)).not.toMatch(/private-source|fixture-secret|MARIMO_TOKEN/u);
   });
 
@@ -599,12 +600,12 @@ describe("bounded output, ownership and durable snapshots", () => {
 
 describe("native exclusion, active-session bounds and activity", () => {
   test("native exclusivity is url+canonicalPath across owners, branches and captured kernel sessions", async () => {
-    const { host, native } = setup(); host.start(spec({ target: { ...target, pairSessionId: "sess-old" } }));
+    const { host, native } = setup(); host.start(spec({ target: { ...target, runtimeId: "rt-old" } }));
     for (const url of [target.url + "/", "http://localhost:2718", "http://[::1]:2718/"]) {
       expect(() => host.start(spec({ id: `collision-${url}`, owner: { sessionId: "another-pi", anchorId: "another-branch" },
-        target: { ...target, url, path: "/symlink/notebook.py", sessionId: "new-kernel", pairSessionId: "sess-new" } }))).toThrow(/busy.*marimo_watch/iu);
+        target: { ...target, url, path: "/symlink/notebook.py", sessionId: "new-kernel", runtimeId: "rt-new" } }))).toThrow(/busy.*marimo_watch/iu);
     }
-    expect(() => host.start(spec({ id: "same-routing-replacement", target: { ...target, pairSessionId: "sess-new" } }))).toThrow(/busy.*marimo_watch/iu);
+    expect(() => host.start(spec({ id: "same-routing-replacement", target: { ...target, runtimeId: "rt-new" } }))).toThrow(/busy.*marimo_watch/iu);
     host.start(spec({ id: "different-path", target: targets("different") }));
     host.start(spec({ id: "different-url", target: { ...target, url: "http://127.0.0.1:2719" } }));
     await flush();
@@ -624,17 +625,13 @@ describe("native exclusion, active-session bounds and activity", () => {
     expect(() => host.start(spec({ id: "slot-reused", owner: owners("fresh"), target: targets("reused") }))).not.toThrow();
   });
 
-  test("needsKernel/activity reflect owned active work and subscription, not historical terminal work", async () => {
+  test("activity reflects owned active work and subscription, not historical terminal work", async () => {
     const { host, native } = setup(); host.start(spec()); await flush();
-    expect(host.needsKernel("http://localhost:2718/", target.canonicalPath)).toBe(true);
-    expect(host.needsKernel(target.url, target.path)).toBe(true);
-    expect(host.needsKernel(target.url, "/other.py")).toBe(false);
     expect(host.activity(owner.sessionId, target)).toMatchObject({ running: true, startedAt: 123_456, detail: ["executing Python", "resume armed"] });
     expect(host.activity("other-pi", target).running).toBe(false);
     host.unsubscribe(owner, "exec-1");
     expect(host.activity(owner.sessionId, target).detail).toEqual(["executing Python"]);
     native.executions()[0]!.child.close(1);
-    expect(host.needsKernel(target.url)).toBe(false);
     expect(host.activity(owner.sessionId, target)).toMatchObject({ running: false, failed: true, endedAt: 123_456, detail: [] });
   });
 });
@@ -721,7 +718,7 @@ describe("passive watch, observer pooling and all-mode deduplication", () => {
     seeds.push("mutated"); input.target.sessionId = "mutated";
     expect(record).toMatchObject({ state: "running", detached: true });
     expect(observers[0]!.options.seedBusyCells).toEqual(["cell-a", "__scratch__"]);
-    expect(observers[0]!.options.target).toEqual({ url: target.url, path: target.path, sessionId: target.sessionId });
+    expect(observers[0]!.options.target).toEqual({ url: target.url, path: target.path, sessionId: target.sessionId, notebookId: target.notebookId, runtimeId: target.runtimeId });
     record.errors.push("bad"); record.target.path = "bad";
     expect(await host.watch(watchSpec({ id: "duplicate" }))).toMatchObject({ id: "watch-1", errors: [], target });
     expect(observerFactory).toHaveBeenCalledOnce();
@@ -730,11 +727,11 @@ describe("passive watch, observer pooling and all-mode deduplication", () => {
 
   test("replacement stable identity under one routing ID has its own pool and watch record", async () => {
     const { host, observers } = setup();
-    const old = { ...target, pairSessionId: "sess-old" };
-    const replacement = { ...target, pairSessionId: "sess-new" };
+    const old = { ...target, runtimeId: "rt-old" };
+    const replacement = { ...target, runtimeId: "rt-new" };
     await expect(host.watch(watchSpec({ target: old, seedBusyCells: ["busy"] }))).resolves.toMatchObject({ id: "watch-1", state: "running" });
     await expect(host.watch(watchSpec({ id: "watch-new", target: replacement, seedBusyCells: ["busy"] }))).resolves.toMatchObject({ id: "watch-new", state: "running" });
-    expect(observers.map(o => o.options.target.pairSessionId)).toEqual(["sess-old", "sess-new"]);
+    expect(observers.map(o => o.options.target.runtimeId)).toEqual(["rt-old", "rt-new"]);
     observers[1]!.emit(wave("seeded-wave", "succeeded"));
     expect(host.get(owner, "watch-new").state).toBe("succeeded");
     expect(host.get(owner, "watch-1").state).toBe("running");
@@ -904,9 +901,9 @@ test("owner listeners are session-scoped, errors isolated, and replaceable witho
 test("target keys normalize loopback URLs but retain canonical path and captured session identity", () => {
   expect(executionTargetKey({ ...target, url: "http://localhost:2718/", path: "/alias.py" })).toBe(executionTargetKey(target));
   expect(executionTargetKey({ ...target, sessionId: "another" })).not.toBe(executionTargetKey(target));
-  const modern = { ...target, pairSessionId: "sess-old" };
+  const modern = { ...target, runtimeId: "rt-old" };
   expect(executionTargetKey(modern)).not.toBe(executionTargetKey(target));
-  expect(executionTargetKey({ ...modern, pairSessionId: "sess-new" })).not.toBe(executionTargetKey(modern));
+  expect(executionTargetKey({ ...modern, runtimeId: "rt-new" })).not.toBe(executionTargetKey(modern));
   expect(executionTargetKey(targets("another"))).not.toBe(executionTargetKey(target));
   for (const state of ["starting", "running", "reconnecting"] as const) expect(isExecutionTerminal(state)).toBe(false);
   for (const state of ["succeeded", "failed", "interrupted", "unknown"] as const) expect(isExecutionTerminal(state)).toBe(true);

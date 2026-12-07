@@ -1,11 +1,15 @@
 // index.ts with servers waiting for their notebook to be opened: the footer lines (an open
 // notebook's line unchanged, waiting ones `not open` and linked), and /marimo open.
-import { readFileSync } from "node:fs";
 import { afterEach, expect, test, vi } from "vitest";
 import { setCapabilityOverrides } from "@earendil-works/pi-tui";
-import type { Cancellable, Io, StreamEnd } from "../src/core/io.js";
+import type { Io } from "../src/core/io.js";
+import { type FakeMarimo, FakeMarimo as Fake, delegatingIo } from "./fake-host.js";
 
-const host = vi.hoisted(() => ({ sessions: {} as Record<string, Record<string, { path: string }>>, spawned: [] as Array<[string, string[]]>, feeds: [] as Array<(text: string) => void> }));
+const host = vi.hoisted(() => ({ fake: undefined as unknown as FakeMarimo, spawned: [] as Array<[string, string[]]> }));
+const A = "http://127.0.0.1:2718";
+const B = "http://127.0.0.1:2719";
+/** Two servers, each started on one notebook that nobody has opened. */
+const servers = () => new Fake({ root: "/w" }, { [A]: [{ id: "nb-0", path: "/w/0_first.py" }], [B]: [{ id: "nb-1", path: "/w/1_second.py" }] });
 
 vi.mock("node:child_process", () => ({
   spawn: (cmd: string, args: string[]) => {
@@ -13,26 +17,32 @@ vi.mock("node:child_process", () => ({
     return { on: () => ({ unref: () => undefined }), unref: () => undefined };
   },
 }));
-vi.mock("../src/core/node-io.js", () => ({
-  nodeIo: (): Io => ({
-    registryEntries: async () => [2718, 2719].map((port) => ({ port, host: "127.0.0.1" })),
-    getJson: async (url: string) => (url.endsWith("/api/sessions") ? host.sessions[new URL(url).port] ?? {} : undefined),
-    postJson: async (url: string) => {
-      const port = new URL(url).port;
-      return { files: [{ path: port === "2718" ? "/w/0_first.py" : "/w/1_second.py", isDirectory: false, isMarimoFile: true }] };
-    },
-    stream: (_url, _headers, feed): Cancellable<StreamEnd> => { host.feeds.push(feed); return { done: new Promise(() => undefined), cancel: () => undefined }; },
-    realpath: async (p: string) => p,
-    sleep(ms: number): Cancellable<void> {
-      let t: ReturnType<typeof setTimeout> | undefined;
-      let wake!: () => void;
-      const done = new Promise<void>((r) => { wake = r; t = setTimeout(r, ms); });
-      return { done, cancel: () => { clearTimeout(t); wake(); } };
-    },
-  }),
+vi.mock("../src/core/node-io.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/core/node-io.js")>(),
+  nodeIo: (): Io => delegatingIo(() => host.fake),
+}));
+vi.mock("../src/core/hosts.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/core/hosts.js")>(),
+  readHostRecords: async () => host.fake.hosts(),
+  findHost: async (url: string) => (await host.fake.hosts()).find((h) => h.url.startsWith(url)),
 }));
 
 const { default: piMarimo } = await import("../src/index.js");
+
+/** A server that starts a notebook's kernel when asked, as marimo does for PUT /notebooks/{id}/runtime. */
+function serveRuntimes(failures = 0) {
+  const puts: string[] = [];
+  let failed = 0;
+  vi.stubGlobal("fetch", async (url: string, init?: { method?: string }) => {
+    const match = /^(http:\/\/[^/]+)\/api\/marimo\/v1\/notebooks\/([^/]+)\/runtime$/u.exec(url);
+    if (!match || init?.method !== "PUT") throw new Error(`unexpected request ${init?.method ?? "GET"} ${url}`);
+    puts.push(`${match[1]} ${match[2]}`);
+    if (failed++ < failures) return { ok: false, status: 500, text: async () => "" };
+    queueMicrotask(() => host.fake.setRuntime(match[1]!, match[2]!, `rt-${match[2]}`));
+    return { ok: true, status: 202, text: async () => "" };
+  });
+  return puts;
+}
 
 async function until(cond: () => boolean, ms = 3000): Promise<void> {
   const end = Date.now() + ms;
@@ -75,23 +85,24 @@ function setup(select?: (title: string, options: string[]) => string | undefined
 }
 
 afterEach(() => {
-  host.sessions = {};
   host.spawned.length = 0;
-  host.feeds.length = 0;
   setCapabilityOverrides({});
   vi.unstubAllGlobals();
 });
 
 const link = (url: string, text: string) => `\x1b]8;;${url}\x1b\\${text}\x1b]8;;\x1b\\`;
+const editor = (server: string, file: string) => `${server}/?file=${encodeURIComponent(file)}`;
+const opener = process.platform === "darwin" ? "open" : "xdg-open";
 
 test("a running server whose notebook is open nowhere gets a linked `not open` footer line", async () => {
   setCapabilityOverrides({ hyperlinks: true });
+  host.fake = servers();
   const x = setup();
   await x.fire("session_start");
   await until(() => x.live().length === 2);
   expect(x.live()).toEqual([
-    `marimo: ${link("http://127.0.0.1:2718/", "0_first.py")} · :2718 · not open`,
-    `marimo: ${link("http://127.0.0.1:2719/", "1_second.py")} · :2719 · not open`,
+    `marimo: ${link(editor(A, "/w/0_first.py"), "0_first.py")} · :2718 · not open`,
+    `marimo: ${link(editor(B, "/w/1_second.py"), "1_second.py")} · :2719 · not open`,
   ]);
   await x.fire("session_shutdown");
   expect(x.live()).toEqual([]);
@@ -99,6 +110,7 @@ test("a running server whose notebook is open nowhere gets a linked `not open` f
 
 test("without terminal hyperlinks the line is the plain shape", async () => {
   setCapabilityOverrides({ hyperlinks: false });
+  host.fake = servers();
   const x = setup();
   await x.fire("session_start");
   await until(() => x.live().length === 2);
@@ -106,12 +118,13 @@ test("without terminal hyperlinks the line is the plain shape", async () => {
   await x.fire("session_shutdown");
 });
 
-test("a notebook opened in a browser leaves the waiting lines (and is not shown until the agent uses it)", async () => {
+test("a notebook that gets a kernel leaves the waiting lines (and is not shown until the agent uses it)", async () => {
   setCapabilityOverrides({ hyperlinks: false });
+  host.fake = servers();
   const x = setup();
   await x.fire("session_start");
   await until(() => x.live().length === 2);
-  host.sessions["2718"] = { s1: { path: "/w/0_first.py" } };
+  host.fake.setRuntime(A, "nb-0", "rt-0");
   await x.fire("before_agent_start"); // rescans now instead of at the next poll
   await until(() => x.live().length === 1);
   expect(x.live()).toEqual(["marimo: 1_second.py · :2719 · not open"]);
@@ -120,25 +133,28 @@ test("a notebook opened in a browser leaves the waiting lines (and is not shown 
 
 test("/marimo open opens the one waiting notebook, or the picked one", async () => {
   setCapabilityOverrides({ hyperlinks: false });
-  host.sessions["2718"] = { s1: { path: "/w/0_first.py" } };
+  host.fake = servers();
+  host.fake.setRuntime(A, "nb-0", "rt-0");
   const one = setup();
   await one.fire("session_start");
   await until(() => one.live().length === 1);
   await one.run("open");
-  expect(host.spawned).toEqual([[process.platform === "darwin" ? "open" : "xdg-open", ["http://127.0.0.1:2719/"]]]);
+  expect(host.spawned).toEqual([[opener, [editor(B, "/w/1_second.py")]]]);
   expect(one.notes).toEqual(["marimo: opening 1_second.py"]);
   await one.fire("session_shutdown");
 
   host.spawned.length = 0;
-  host.sessions = {};
+  host.fake = servers();
   const two = setup((_title, options) => options[0]);
   await two.fire("session_start");
   await until(() => two.live().length === 2);
   await two.run("open");
-  expect(host.spawned.map(([, args]) => args)).toEqual([["http://127.0.0.1:2718/"]]);
+  expect(host.spawned.map(([, args]) => args)).toEqual([[editor(A, "/w/0_first.py")]]);
   await two.fire("session_shutdown");
 
-  host.sessions = { "2718": { s1: { path: "/w/0_first.py" } }, "2719": { s2: { path: "/w/1_second.py" } } };
+  host.fake = servers();
+  host.fake.setRuntime(A, "nb-0", "rt-0");
+  host.fake.setRuntime(B, "nb-1", "rt-1");
   const none = setup();
   await none.fire("session_start");
   await none.fire("before_agent_start");
@@ -150,8 +166,10 @@ test("/marimo open opens the one waiting notebook, or the picked one", async () 
   await none.fire("session_shutdown");
 });
 
-test("in the TUI the footer lines give way to rows under the prompt: waiting servers are rows, and Enter opens them in the browser", async () => {
+test("in the TUI the footer lines give way to rows under the prompt: waiting servers are rows, and Enter opens them", async () => {
   setCapabilityOverrides({ hyperlinks: true });
+  host.fake = servers();
+  serveRuntimes(1);
   const x = setup(undefined, "tui");
   await x.fire("session_start");
   await until(() => (x.section()?.pill(Date.now())?.rows?.length ?? 0) === 2);
@@ -162,68 +180,51 @@ test("in the TUI the footer lines give way to rows under the prompt: waiting ser
   ]);
   // Nothing in the footer.
   expect(x.live()).toEqual([]);
-  await x.section().open(rows[1].key, {});
-  expect(host.spawned).toEqual([[process.platform === "darwin" ? "open" : "xdg-open", ["http://127.0.0.1:2719/"]]]);
   // A server's row is not stoppable: it is not a run.
   expect(x.section().canStop(rows[1].key)).toBe(false);
   await x.fire("session_shutdown");
 });
 
-test("a marimo-pair call at a server whose notebook is open nowhere opens it first, without a browser", async () => {
+test("a marimo-pair call at a server whose notebook is open nowhere starts its kernel first, without a browser", async () => {
   const { MarimoWatcher } = await import("../src/core/watcher.js");
   const resolved = vi.spyOn(MarimoWatcher.prototype, "resolvedTargets");
   setCapabilityOverrides({ hyperlinks: false });
-  const sockets: Array<{ url: string }> = [];
-  class FakeSocket {
-    onmessage: ((e: { data: unknown }) => void) | null = null;
-    onerror: (() => void) | null = null;
-    onclose: (() => void) | null = null;
-    constructor(readonly url: string) {
-      sockets.push(this);
-      // The server starts the kernel and lists the session.
-      queueMicrotask(() => {
-        host.sessions[new URL(url).port] = { [new URL(url).searchParams.get("session_id")!]: { path: new URL(url).port === "2718" ? "/w/0_first.py" : "/w/1_second.py" } };
-        this.onmessage?.({ data: '{"op": "kernel-ready", "data": {}}' });
-      });
-    }
-    close() {}
-  }
-  vi.stubGlobal("WebSocket", FakeSocket);
+  host.fake = servers();
+  const puts = serveRuntimes();
   const x = setup(undefined, "tui");
   await x.fire("session_start");
   await until(() => (x.section()?.pill(Date.now())?.rows?.length ?? 0) === 2);
-  const pair = "bash /s/marimo-pair/scripts/execute-code.sh --url http://127.0.0.1:2719 --file /w/1_second.py -c 'print(1)'";
-  let completed = false;
-  const first = x.fire("tool_call", { toolCallId: "t1", toolName: "bg_run", input: { command: pair } }).then(() => { completed = true; });
-  await until(() => host.feeds.length > 0);
-  expect(completed).toBe(false);
+  const pair = "marimo pair execute --url http://127.0.0.1:2719 --file /w/1_second.py -c 'print(1)'";
   expect(resolved).not.toHaveBeenCalled();
-  host.feeds.at(-1)!(readFileSync(new URL("./fixtures/kiosk-run.sse", import.meta.url), "utf8"));
-  await first;
-  expect(completed).toBe(true);
-  expect(resolved).toHaveReturnedWith([expect.objectContaining({ connection: "connected", attachment: expect.objectContaining({ path: "/w/1_second.py" }) })]);
-  // Only the server the call names was opened, through the page's own WebSocket address.
-  expect(sockets).toHaveLength(1);
-  const url = new URL(sockets[0]!.url);
-  expect(url.origin).toBe("ws://127.0.0.1:2719");
-  expect(url.pathname).toBe("/ws");
-  expect(url.searchParams.get("file")).toBe("/w/1_second.py");
-  expect(url.searchParams.get("session_id")).toMatch(/^s_/u);
+  await x.fire("tool_call", { toolCallId: "t1", toolName: "bg_run", input: { command: pair } });
+  expect(resolved).toHaveReturnedWith([expect.objectContaining({ connection: "connected", attachment: expect.objectContaining({ path: "/w/1_second.py", notebookId: "nb-1" }) })]);
+  // Only the server the call names was started, through the host API.
+  expect(puts).toEqual([`${B} nb-1`]);
   expect(host.spawned).toEqual([]);
-  // Reusing the exact notebook and making an unrelated call never start a second session or browser.
+  // Reusing the exact notebook and making an unrelated call never start a second kernel or a browser.
   await x.fire("tool_call", { toolCallId: "t2", input: { command: pair } });
   await x.fire("tool_call", { toolCallId: "t3", input: { command: "ls" } });
-  expect(sockets).toHaveLength(1);
+  expect(puts).toHaveLength(1);
   expect(host.spawned).toEqual([]);
   await x.fire("session_shutdown");
   resolved.mockRestore();
-  vi.unstubAllGlobals();
+});
+
+test("a call may name the waiting notebook by its id", async () => {
+  host.fake = servers();
+  const puts = serveRuntimes();
+  const x = setup();
+  await x.fire("session_start");
+  await until(() => x.live().length === 2);
+  await x.fire("tool_call", { toolCallId: "t1", toolName: "bash", input: { command: "marimo pair execute --url http://127.0.0.1:2719 --notebook nb-1 -c 'print(1)'" } });
+  expect(puts).toEqual([`${B} nb-1`]);
+  await x.fire("session_shutdown");
 });
 
 test("a failed or timed-out first attachment blocks the action instead of dispatching it", async () => {
-  const { HeadlessSessions } = await import("../src/core/headless.js");
   const { MarimoWatcher } = await import("../src/core/watcher.js");
-  const attach = vi.spyOn(HeadlessSessions.prototype, "attach").mockRejectedValueOnce(new Error("socket failed")).mockResolvedValue("s_exact");
+  host.fake = servers();
+  serveRuntimes(1);
   const ready = vi.spyOn(MarimoWatcher.prototype, "waitForReady").mockResolvedValue(false);
   const resolved = vi.spyOn(MarimoWatcher.prototype, "resolvedTargets");
   const x = setup();
@@ -231,48 +232,52 @@ test("a failed or timed-out first attachment blocks the action instead of dispat
     await x.fire("session_start");
     await until(() => x.live().length === 2);
     const event = { toolName: "bash", input: { command: "bash /s/marimo-pair/scripts/execute-code.sh --url http://127.0.0.1:2719 --file /w/1_second.py -c 'print(1)'" } };
-    expect(await x.fire("tool_call", event)).toMatchObject({ block: true, reason: expect.stringContaining("socket failed") });
+    expect(await x.fire("tool_call", event)).toMatchObject({ block: true, reason: expect.stringContaining("marimo answered 500") });
     expect(await x.fire("tool_call", event)).toMatchObject({ block: true, reason: expect.stringContaining("no action was sent") });
-    expect(ready).toHaveBeenCalledExactlyOnceWith({ url: "http://127.0.0.1:2719", path: "/w/1_second.py", sessionId: "s_exact" }, 3000);
+    expect(ready).toHaveBeenCalledExactlyOnceWith({ url: "http://127.0.0.1:2719", path: "/w/1_second.py" }, 15_000);
     expect(resolved).not.toHaveBeenCalled();
-  } finally { await x.fire("session_shutdown"); attach.mockRestore(); ready.mockRestore(); resolved.mockRestore(); }
+  } finally { await x.fire("session_shutdown"); ready.mockRestore(); resolved.mockRestore(); }
 });
 
-test("a replaced watcher cannot receive a legacy target after attachment waits", async () => {
-  const { HeadlessSessions } = await import("../src/core/headless.js");
+test("a replaced watcher cannot receive a target after the kernel starts", async () => {
   const { MarimoWatcher } = await import("../src/core/watcher.js");
-  let release!: (id: string) => void;
-  const attach = vi.spyOn(HeadlessSessions.prototype, "attach").mockImplementation(() => new Promise(r => { release = r; }));
+  host.fake = servers();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  vi.stubGlobal("fetch", async () => { await gate; return { ok: true, status: 202, text: async () => "" }; });
   const resolved = vi.spyOn(MarimoWatcher.prototype, "resolvedTargets");
   const x = setup();
   try {
     await x.fire("session_start");
     await until(() => x.live().length === 2);
     const pending = x.fire("tool_call", { toolName: "bg_run", input: { command: "execute-code.sh --url http://127.0.0.1:2719 --file /w/1_second.py" } });
-    await until(() => !!release);
+    await new Promise((r) => setTimeout(r, 50));
     await x.fire("session_start");
-    release("s_old");
+    release();
     expect(await pending).toMatchObject({ block: true });
     expect(resolved).not.toHaveBeenCalled();
-  } finally { await x.fire("session_shutdown"); attach.mockRestore(); resolved.mockRestore(); }
+  } finally { await x.fire("session_shutdown"); resolved.mockRestore(); }
 });
 
-test("Enter on a `not open` row opens the notebook here and shows its view; if it cannot, the browser opens instead", async () => {
+test("Enter on a `not open` row starts the notebook's kernel here; if it cannot, the browser opens instead", async () => {
   setCapabilityOverrides({ hyperlinks: false });
-  class FailingSocket {
-    onerror: (() => void) | null = null;
-    onmessage = null;
-    onclose: (() => void) | null = null;
-    constructor() { queueMicrotask(() => this.onerror?.()); }
-    close() {}
-  }
-  vi.stubGlobal("WebSocket", FailingSocket);
+  host.fake = servers();
+  const puts = serveRuntimes();
   const x = setup(undefined, "tui");
   await x.fire("session_start");
   await until(() => (x.section()?.pill(Date.now())?.rows?.length ?? 0) === 2);
   const rows = x.section().pill(Date.now()).rows;
-  await x.section().open(rows[0].key, {});
-  expect(host.spawned).toEqual([[process.platform === "darwin" ? "open" : "xdg-open", ["http://127.0.0.1:2718/"]]]);
+  await x.section().open(rows[1].key, {});
+  expect(puts).toEqual([`${B} nb-1`]);
   await x.fire("session_shutdown");
-  vi.unstubAllGlobals();
+
+  host.spawned.length = 0;
+  host.fake = servers();
+  vi.stubGlobal("fetch", async () => ({ ok: false, status: 500, text: async () => "" }));
+  const failing = setup(undefined, "tui");
+  await failing.fire("session_start");
+  await until(() => (failing.section()?.pill(Date.now())?.rows?.length ?? 0) === 2);
+  await failing.section().open(failing.section().pill(Date.now()).rows[0].key, {});
+  expect(host.spawned).toEqual([[opener, [editor(A, "/w/0_first.py")]]]);
+  await failing.fire("session_shutdown");
 });

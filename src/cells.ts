@@ -49,7 +49,7 @@ const targetOf = (followed: Followed): Target => ({
 });
 const samePublicTarget = (a: ExecutionTarget, b: ExecutionTarget): boolean => a.url === b.url && a.path === b.path &&
   a.canonicalPath === b.canonicalPath && a.sessionId === b.sessionId;
-const sameIdentity = (a: ExecutionTarget, b: ExecutionTarget): boolean => samePublicTarget(a, b) && a.pairSessionId === b.pairSessionId;
+const sameIdentity = (a: ExecutionTarget, b: ExecutionTarget): boolean => samePublicTarget(a, b) && a.runtimeId === b.runtimeId;
 // help(cm) can exceed the host's retained line count. The pydoc FILE footer
 // identifies the same module when its leading package/module line is evicted.
 const verifiedHelp = (stdout: string): boolean => /^\s+get_context\(/mu.test(stdout) && (

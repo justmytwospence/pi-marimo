@@ -1,5 +1,5 @@
 // Read-only connection facts. Never render cell source, errors' contents, or outputs.
-import type { NotebookSession } from "./registry.ts";
+import type { NotebookSession } from "./catalog.ts";
 import { sameServer } from "./touch.ts";
 import type { Followed } from "./watcher.ts";
 
@@ -13,7 +13,8 @@ interface ObservedNotebook {
   readonly url: string;
   readonly path: string;
   readonly sessionId: string;
-  readonly pairSessionId?: string;
+  readonly notebookId: string;
+  readonly runtimeId: string;
   readonly connection: Followed["connection"];
   readonly observationError?: string;
   readonly seq: number;
@@ -33,7 +34,7 @@ function serverOrigin(raw: string): string {
   } catch { return "unavailable"; }
 }
 
-/** Capture the selected identities and observed document facts before any registry I/O. */
+/** Capture the selected identities and observed document facts before any catalog I/O. */
 export function captureConnectionDiagnostics(followed: readonly Followed[]): DiagnosticsSnapshot {
   const notebooks = followed.slice(0, NOTEBOOK_LIMIT).map(f => {
     const unrun = new Set(f.notebook.unrunAgentCells().map(c => c.id));
@@ -45,7 +46,8 @@ export function captureConnectionDiagnostics(followed: readonly Followed[]): Dia
       url: f.attachment.url,
       path: f.canonicalPath ?? f.attachment.path,
       sessionId: f.attachment.sessionId,
-      pairSessionId: f.attachment.pairSessionId,
+      notebookId: f.attachment.notebookId,
+      runtimeId: f.attachment.runtimeId,
       connection: f.connection,
       observationError: f.observationError,
       seq: f.notebook.seq,
@@ -56,15 +58,15 @@ export function captureConnectionDiagnostics(followed: readonly Followed[]): Dia
   return { notebooks, omittedNotebooks: Math.max(0, followed.length - NOTEBOOK_LIMIT) };
 }
 
-/** Format a captured observation alongside the registry listing; undefined means lookup failed. */
+/** Format a captured observation alongside the catalog listing; undefined means lookup failed. */
 export function connectionDiagnostics(snapshot: DiagnosticsSnapshot, sessions: readonly NotebookSession[] | undefined): string {
-  const lines = [sessions ? "Registry: available" : "Registry: unavailable"];
+  const lines = [sessions ? "Catalog: available" : "Catalog: unavailable"];
   for (const f of snapshot.notebooks) {
     const matches = sessions?.filter(s => sameServer(s.url, f.url) && s.path === f.path);
     lines.push(`Notebook: ${f.path}`,
       `  Server: ${serverOrigin(f.url)}`,
-      `  Selected routing ID: ${f.sessionId}; stable ID: ${f.pairSessionId ?? "unavailable"}`,
-      `  Listed kernels: ${matches ? matches.map(s => `${s.sessionId} (stable: ${s.pairSessionId ?? "unavailable"})`).join(", ") || "none" : "unavailable"}`,
+      `  Notebook ID: ${f.notebookId}; runtime: ${f.runtimeId}`,
+      `  Listed runtimes: ${matches ? matches.map(s => s.runtimeId).join(", ") || "none" : "unavailable"}`,
       `  Connection: ${f.connection}${f.observationError ? `; observation error: ${f.observationError}` : ""}`,
       `  Observed document sequence: ${f.seq}`,
       ...f.attention,

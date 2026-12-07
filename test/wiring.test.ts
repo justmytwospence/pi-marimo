@@ -12,6 +12,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { CODE_MODE_HELP } from "../src/cells.js";
 import { sourceHash } from "../src/core/cell-operation.js";
 import type { Cancellable, Io, StreamEnd } from "../src/core/io.js";
+import { frame, marimo, snapshot } from "./host-frames.js";
 import { NotebookState } from "../src/core/notebook.js";
 import { MarimoWatcher, type Followed } from "../src/core/watcher.js";
 import type { ExecuteParams } from "../src/executions.js";
@@ -25,32 +26,49 @@ vi.mock("@earendil-works/pi-coding-agent", async importOriginal => ({
   keyHint: (_action: string, text: string) => `<configured-expand> ${text}`,
 }));
 
-/** A marimo server with one session (`/w/nb.py`, unless a test adds more) whose /sse streams the test feeds. */
-const server = vi.hoisted(() => ({ feeds: [] as Array<(text: string) => void>, urls: [] as string[], sessions: {} as Record<string, { path: string; session_id?: string }> }));
+/**
+ * A marimo server with one notebook (`/w/nb.py`, unless a test adds more) whose event streams the test feeds. A
+ * session `sN` is notebook `nb-sN` with kernel `rt-sN`; what a test feeds says `nb-fixture` and `rt-fixture`.
+ */
+const server = vi.hoisted(() => ({ feeds: [] as Array<(text: string) => void>, urls: [] as string[], sessions: {} as Record<string, { path: string }> }));
 
-vi.mock("../src/core/node-io.js", () => ({
-  nodeIo: (): Io => ({
-    registryEntries: async () => [{ port: 2799, host: "127.0.0.1" }],
-    getJson: async (url: string) => (url.endsWith("/api/sessions") ? server.sessions : undefined),
-    stream(url: string, _headers: Record<string, string>, onText: (text: string) => void): Cancellable<StreamEnd> {
-      let end!: (e: StreamEnd) => void;
-      const done = new Promise<StreamEnd>((r) => (end = r));
-      server.feeds.push(onText);
-      server.urls.push(url);
-      return { done, cancel: () => end({ ok: true }) };
-    },
-    realpath: async (p: string) => p,
-    sleep(ms: number): Cancellable<void> {
-      let t: ReturnType<typeof setTimeout> | undefined;
-      let wake!: () => void;
-      const done = new Promise<void>((r) => {
-        wake = r;
-        t = setTimeout(r, ms);
-      });
-      return { done, cancel: () => { clearTimeout(t); wake(); } };
-    },
-  }),
-}));
+vi.mock("../src/core/hosts.js", async importOriginal => {
+  const { hostRecord } = await import("./host-frames.js");
+  const record = () => hostRecord("http://127.0.0.1:2799");
+  return { ...await importOriginal<typeof import("../src/core/hosts.js")>(), readHostRecords: async () => [record()], findHost: async () => record() };
+});
+vi.mock("../src/core/node-io.js", async () => {
+  const { catalog } = await import("./host-frames.js");
+  return {
+    nodeIo: (): Io => ({
+      stream(url: string, _headers: Record<string, string>, onText: (text: string) => void): Cancellable<StreamEnd> {
+        let end!: (e: StreamEnd) => void;
+        const done = new Promise<StreamEnd>((r) => (end = r));
+        const notebook = /\/notebooks\/([^/]+)\/events$/u.exec(url)?.[1];
+        if (notebook) {
+          const id = decodeURIComponent(notebook);
+          const runtime = id.replace(/^nb-/u, "rt-");
+          server.feeds.push((text) => onText(text.replaceAll("nb-fixture", id).replaceAll("rt-fixture", runtime)));
+          server.urls.push(url);
+        } else {
+          queueMicrotask(() => onText(catalog(Object.entries(server.sessions).map(([key, s]) => ({ id: `nb-${key}`, path: s.path, runtime: `rt-${key}` })), CWD)));
+        }
+        return { done, cancel: () => end({ ok: true }) };
+      },
+      exists: async () => false,
+      realpath: async (p: string) => p,
+      sleep(ms: number): Cancellable<void> {
+        let t: ReturnType<typeof setTimeout> | undefined;
+        let wake!: () => void;
+        const done = new Promise<void>((r) => {
+          wake = r;
+          t = setTimeout(r, ms);
+        });
+        return { done, cancel: () => { clearTimeout(t); wake(); } };
+      },
+    }),
+  };
+});
 
 const executionBoundary = vi.hoisted(() => ({ host: undefined as import("../src/core/execution.js").ExecutionHost | undefined }));
 vi.mock("../src/core/execution.js", async importOriginal => {
@@ -59,7 +77,6 @@ vi.mock("../src/core/execution.js", async importOriginal => {
 });
 
 const { default: piMarimo } = await import("../src/index.js");
-const { HeadlessSessions, ownHeadlessSessions } = await import("../src/core/headless.js");
 const { ExecutionHost } = await import("../src/core/execution.js");
 const { ExecutionSession } = await import("../src/executions.js");
 const { EditCellService } = await import("../src/core/edit-cell.js");
@@ -67,8 +84,6 @@ const { EditCellService } = await import("../src/core/edit-cell.js");
 test("inline services use the followed session, never replay a failed mutation, and dispose", async () => {
   const x = setup();
   const order: string[] = [];
-  const attach = vi.spyOn(HeadlessSessions.prototype, "attach").mockImplementation(async () => { order.push("acquire"); return "write-session"; });
-  const has = vi.spyOn(HeadlessSessions.prototype, "has").mockReturnValue(true);
   const save = vi.spyOn(EditCellService.prototype, "saveCell").mockImplementation(async () => { order.push("save"); throw new Error("HTTP 500 after a possibly applied save"); });
   const run = vi.spyOn(EditCellService.prototype, "runSavedCell").mockImplementation(async () => { order.push("run"); });
   const dispose = vi.spyOn(EditCellService.prototype, "dispose");
@@ -86,9 +101,8 @@ test("inline services use the followed session, never replay a failed mutation, 
     const editorDispose = vi.spyOn(actions.editors, "dispose");
     await expect(actions.saveCell(f, "PKri", "draft", "base")).rejects.toThrow("HTTP 500");
     expect(order).toEqual(["save"]);
-    expect(attach).not.toHaveBeenCalled();
     expect(save).toHaveBeenCalledOnce();
-    expect((save.mock.instances[0] as any).options.target).toEqual({ url: SERVER, sessionId: "s1" });
+    expect((save.mock.instances[0] as any).options.target).toEqual({ url: SERVER, sessionId: "host-nb-s1", notebookId: "nb-s1" });
     expect(run).not.toHaveBeenCalled();
     await actions.runSavedCell(f, "PKri", "canonical");
     expect(order).toEqual(["save", "run"]);
@@ -102,15 +116,13 @@ test("inline services use the followed session, never replay a failed mutation, 
   } finally {
     view?.dispose();
     await x.fire("session_shutdown");
-    attach.mockRestore(); has.mockRestore(); save.mockRestore(); run.mockRestore(); dispose.mockRestore();
+    save.mockRestore(); run.mockRestore(); dispose.mockRestore();
   }
 });
 
 test("package clients are lazy, followed-session-bound, reused and disposed", async () => {
   const { PackageClient } = await import("../src/core/packages.js");
   const x = setup();
-  const attach = vi.spyOn(HeadlessSessions.prototype, "attach").mockResolvedValue("package-write-session");
-  const has = vi.spyOn(HeadlessSessions.prototype, "has").mockReturnValue(true);
   const dispose = vi.spyOn(PackageClient.prototype, "dispose");
   let view: any;
   try {
@@ -119,19 +131,17 @@ test("package clients are lazy, followed-session-bound, reused and disposed", as
     const section = x.of("activity:section")[0]?.section;
     await section.open(section.entries(Date.now())[0].key, x.ui);
     view = x.customs.at(-1).view;
-    expect(attach).not.toHaveBeenCalled();
     const f = view.actions.followed()[0];
     const client = await view.actions.packages(f);
     expect(client).toBeInstanceOf(PackageClient);
-    expect(client.options.target.sessionId).toBe("s1");
-    expect(attach).not.toHaveBeenCalled();
+    expect(client.options.target.sessionId).toBe("host-nb-s1");
     expect(client.options.filename).toBe("/w/nb.py");
     expect(client.options.executeOnce).toBeTypeOf("function");
     expect(await view.actions.packages(f)).toBe(client);
     f.connection = "disconnected";
     await expect(view.actions.packages(f)).rejects.toThrow("session changed");
     await x.fire("session_shutdown"); expect(dispose).toHaveBeenCalled();
-  } finally { view?.dispose(); await x.fire("session_shutdown"); attach.mockRestore(); has.mockRestore(); dispose.mockRestore(); }
+  } finally { view?.dispose(); await x.fire("session_shutdown"); dispose.mockRestore(); }
 });
 
 test("reconciliation applies the read snapshot but never overwrites a later transaction", async () => {
@@ -141,8 +151,7 @@ test("reconciliation applies the read snapshot but never overwrites a later tran
   let delayed = false;
   const posts: string[] = [];
   vi.stubGlobal("fetch", async (_url: string, init: any) => {
-    if (init?.method !== "POST") return { ok: true, status: 200, text: async () => '<html data-token="tok123">' };
-    posts.push(init.headers["Marimo-Session-Id"]);
+    posts.push(init.headers["Marimo-Stable-Session-Id"]);
     const marker = /pi-marimo-reconcile-[\w-]+:/u.exec(JSON.parse(init.body).code)![0];
     return { ok: true, status: 200, body: (async function* () {
       if (delayed) await new Promise<void>(r => { release = r; });
@@ -162,7 +171,7 @@ test("reconciliation applies the read snapshot but never overwrites a later tran
     nb.f.notebook.apply("notebook-document-transaction", { transaction: { source: "code-mode", changes: [{ type: "set-code", cellId: "PKri", code: "newer" }] } });
     release!(); await pending;
     expect(nb.f.notebook.cells.get("PKri").code).toBe("newer");
-    expect(posts).toEqual(["s1", "s1"]);
+    expect(posts).toEqual(["nb-s1", "nb-s1"]);
   } finally { view?.dispose(); await x.fire("session_shutdown"); save.mockRestore(); vi.unstubAllGlobals(); }
 });
 
@@ -196,10 +205,10 @@ test("native inline confirmations default to cancel, fit phone labels, and copy 
 });
 
 /** The recorded run, split where the slow cell starts running. */
-const events = readFileSync(new URL("./fixtures/kiosk-run.sse", import.meta.url), "utf8").split(/\n\n/u).filter(Boolean);
+const events = readFileSync(new URL("./fixtures/host-run.sse", import.meta.url), "utf8").split(/\n\n/u).filter(Boolean);
 const startsAt = events.findIndex((e) => {
-  const m = JSON.parse(e.replace(/^data: /u, ""));
-  return m.op === "cell-op" && m.data.cell_id === "lEQa" && m.data.status === "running";
+  const m = JSON.parse(e.split("\n")[1]!.replace(/^data: /u, "")).marimo;
+  return m?.op === "cell-op" && m.cell_id === "lEQa" && m.status === "running";
 });
 const untilRunning = events.slice(0, startsAt + 1).map((e) => `${e}\n\n`).join("");
 const rest = events.slice(startsAt + 1).map((e) => `${e}\n\n`).join("");
@@ -314,19 +323,18 @@ async function startRun(x: ReturnType<typeof setup>) {
   await x.fire("agent_settled");
 }
 
-test("diagnose is read-only, selects only unique notebook names, and reports unavailable registry", async () => {
+test("diagnose is read-only, selects only unique notebook names, and reports an unavailable catalog", async () => {
   const x = setup();
-  const attach = vi.spyOn(HeadlessSessions.prototype, "attach");
   const refresh = vi.spyOn(MarimoWatcher.prototype, "refresh");
   const list = vi.spyOn(MarimoWatcher.prototype, "list");
   const followed = vi.spyOn(MarimoWatcher.prototype, "followed");
-  const first: Followed = { attachment: { url: SERVER, path: "/a/nb.py", sessionId: "one" }, canonicalPath: "/a/nb.py", notebook: new NotebookState(), connection: "connected", current: true, touchedAt: 0 };
-  const second = { ...first, attachment: { ...first.attachment, path: "/b/nb.py", sessionId: "two" }, canonicalPath: "/b/nb.py" };
+  const first: Followed = { attachment: { url: SERVER, path: "/a/nb.py", sessionId: "host-one", notebookId: "one", runtimeId: "rt-one" }, canonicalPath: "/a/nb.py", notebook: new NotebookState(), connection: "connected", current: true, touchedAt: 0 };
+  const second = { ...first, attachment: { ...first.attachment, path: "/b/nb.py", sessionId: "host-two", notebookId: "two", runtimeId: "rt-two" }, canonicalPath: "/b/nb.py" };
   try {
     await x.fire("session_start");
     followed.mockReturnValue([first, second]);
     list.mockResolvedValue([first.attachment, second.attachment]);
-    refresh.mockClear(); attach.mockClear(); list.mockClear();
+    refresh.mockClear(); list.mockClear();
     expect((await x.commands.get("marimo")!.getArgumentCompletions!("diag")).map(c => c.value)).toContain("diagnose");
     await x.command("marimo", "diagnose nb.py");
     expect(x.notes.at(-1)?.[0]).toContain("ambiguous");
@@ -342,66 +350,67 @@ test("diagnose is read-only, selects only unique notebook names, and reports una
     followed.mockReturnValue([first, second]);
     list.mockRejectedValueOnce(new Error("private token"));
     await x.command("marimo", "diagnose");
-    expect(x.of("message").at(-1).message.content).toContain("Registry: unavailable");
+    expect(x.of("message").at(-1).message.content).toContain("Catalog: unavailable");
     expect(x.of("message").at(-1).message.content).not.toContain("private token");
     expect(list).toHaveBeenCalledTimes(3);
-    expect(refresh).not.toHaveBeenCalled(); expect(attach).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
     const messages = x.of("message").length;
     await x.command("marimo", "show");
     expect(x.of("message")).toHaveLength(messages);
   } finally {
-    followed.mockRestore(); list.mockRestore(); refresh.mockRestore(); attach.mockRestore();
+    followed.mockRestore(); list.mockRestore(); refresh.mockRestore();
     await x.fire("session_shutdown");
   }
 });
 
-test("diagnose keeps the pre-lookup observation when the watcher retargets during registry lookup", async () => {
+test("diagnose keeps the pre-lookup observation when the watcher retargets during the catalog lookup", async () => {
   const x = setup();
-  const registry = Promise.withResolvers<Awaited<ReturnType<MarimoWatcher["list"]>>>();
+  const catalog = Promise.withResolvers<Awaited<ReturnType<MarimoWatcher["list"]>>>();
   let owner: MarimoWatcher | undefined;
   const list = vi.spyOn(MarimoWatcher.prototype, "list").mockImplementationOnce(function (this: MarimoWatcher) {
     owner = this;
-    return registry.promise;
+    return catalog.promise;
   });
   const path = `${CWD}/nb.py`;
-  server.sessions = { s1: { path, session_id: "old-stable" } };
-  const feed = (op: string, data: unknown) => server.feeds.at(-1)!(`data: ${JSON.stringify({ op, data })}\n\n`);
-  const edit = (cellId: string, code: string) => feed("notebook-document-transaction", {
+  const feed = (text: string) => server.feeds.at(-1)!(text);
+  const edit = (cellId: string, code: string) => feed(marimo("notebook-document-transaction", {
     transaction: { source: "browser", changes: [{ type: "set-code", cellId, code }] },
-  });
+  }));
+  const opened = (cell: string, code: string) => snapshot({ cells: [{ id: cell, code }], before: frame("execution", { execution: { id: `run-${cell}`, cell_id: cell, code_fingerprint: `fp-${cell}`, state: { status: "completed", outcome: { kind: "succeeded" } } } }) });
   let pending: Promise<void> | undefined;
   try {
     await x.fire("session_start");
     await until(() => server.feeds.length === 1);
-    feed("kernel-ready", { cell_ids: ["old-cell"], codes: ["x = 1"], last_executed_code: { "old-cell": "x = 1" }, stable_session_id: "old-stable" });
+    feed(opened("old-cell", "x = 1"));
     edit("old-cell", "x = 2");
 
     pending = x.command("marimo", "diagnose nb.py");
-    expect(list).toHaveBeenCalledExactlyOnceWith({ strict: true });
+    expect(list).toHaveBeenCalledOnce();
     expect(x.of("message")).toHaveLength(0);
     const before = owner!.followed()[0]!;
     expect(before.notebook.seq).toBe(1);
 
-    server.sessions = { s2: { path, session_id: "new-stable" } };
+    // The kernel is replaced: marimo lists the notebook again under a new kernel.
+    server.sessions = { s2: { path } };
     owner!.refresh();
     await until(() => server.feeds.length === 2);
-    feed("kernel-ready", { cell_ids: ["new-cell"], codes: ["y = 1"], last_executed_code: { "new-cell": "y = 1" }, stable_session_id: "new-stable" });
+    feed(opened("new-cell", "y = 1"));
     edit("new-cell", "y = 2");
     const after = owner!.followed()[0]!;
-    expect(after.attachment.sessionId).toBe("s2");
+    expect(after.attachment.sessionId).toBe("host-nb-s2");
     expect(after.notebook).toBe(before.notebook); // Retarget mutates the existing observed document.
     expect(after.notebook.seq).toBe(2);
 
-    registry.resolve([{ url: SERVER, path, sessionId: "s2", pairSessionId: "new-stable" }]);
+    catalog.resolve([{ url: SERVER, path, notebookId: "nb-s2", runtimeId: "rt-s2", sessionId: "host-nb-s2" }]);
     await pending;
     const out = x.of("message").at(-1).message.content;
-    expect(out).toContain("Selected routing ID: s1; stable ID: old-stable");
-    expect(out).toContain("Listed kernels: s2 (stable: new-stable)");
+    expect(out).toContain("Notebook ID: nb-s1; runtime: rt-s1");
+    expect(out).toContain("Listed runtimes: rt-s2");
     expect(out).toContain("Observed document sequence: 1");
     expect(out).toContain("old-cell: edited-not-run");
     expect(out).not.toContain("new-cell");
   } finally {
-    registry.resolve([]);
+    catalog.resolve([]);
     await pending;
     list.mockRestore();
     await x.fire("session_shutdown");
@@ -459,34 +468,6 @@ test("execution message renderers improve legacy history without starting or not
   } finally { await x.fire("session_shutdown"); start.mockRestore(); watch.mockRestore(); }
 });
 
-test("session shutdown retains an external headless consumer required by native background work", async () => {
-  const sockets: Array<{ closed: boolean }> = [];
-  class Socket {
-    onopen: ((event: unknown) => void) | null = null;
-    onmessage: ((event: { data: unknown }) => void) | null = null;
-    onerror: ((event: unknown) => void) | null = null;
-    onclose: ((event: unknown) => void) | null = null;
-    closed = false;
-    constructor(_url: string) { sockets.push(this); queueMicrotask(() => this.onmessage?.({ data: '{"op":"kernel-ready","data":{}}' })); }
-    close() { this.closed = true; this.onclose?.({}); }
-  }
-  vi.stubGlobal("WebSocket", Socket);
-  const needed = vi.spyOn(ExecutionHost.prototype, "needsKernel").mockReturnValue(true);
-  const x = setup();
-  try {
-    await x.fire("session_start");
-    await ownHeadlessSessions().attach(SERVER, `${CWD}/nb.py`);
-    await x.fire("session_shutdown");
-    expect(needed).toHaveBeenCalledWith(SERVER);
-    expect(sockets).toHaveLength(1);
-    expect(sockets[0]!.closed).toBe(false);
-    expect(ownHeadlessSessions().onMessage).toBeUndefined();
-  } finally {
-    needed.mockRestore(); ownHeadlessSessions().closeAll(); vi.unstubAllGlobals();
-    await x.fire("session_shutdown");
-  }
-});
-
 test("a run a waking pi-bg job drives: held in herdr, reported as outside work, tasks annotated, no second notice", async () => {
   const x = setup();
   await startRun(x);
@@ -516,15 +497,15 @@ test("stopping a job that drives a run interrupts the kernel it was running cell
   const calls: string[] = [];
   vi.stubGlobal("fetch", async (url: string) => {
     calls.push(url);
-    return { ok: true, status: 200, text: async () => '<html data-token="tok123">' };
+    return { ok: true, status: 202, text: async () => "" };
   });
   const x = setup();
   await startRun(x);
   // Another task stopping touches nothing.
   x.pi.events.emit("bg:killed", { id: "s1" });
   x.pi.events.emit("bg:killed", { id: "j1" });
-  await until(() => calls.some((u) => u.endsWith("/api/kernel/interrupt")));
-  expect(calls.filter((u) => u.endsWith("/api/kernel/interrupt"))).toHaveLength(1);
+  await until(() => calls.some((u) => u.endsWith("/notebooks/nb-s1/runtime/interrupt")));
+  expect(calls.filter((u) => u.endsWith("/runtime/interrupt"))).toHaveLength(1);
   await x.fire("session_shutdown");
   vi.unstubAllGlobals();
 });
@@ -544,7 +525,7 @@ test("the notebooks as background work: a source for the hosts, its own pill alo
   const calls: Array<[string, any]> = [];
   vi.stubGlobal("fetch", async (url: string, init?: any) => {
     calls.push([url, init]);
-    return { ok: true, status: 200, text: async () => '<html data-token="tok123">' };
+    return { ok: true, status: 202, text: async () => "" };
   });
   const x = setup();
   await startRun(x);
@@ -581,9 +562,9 @@ test("the notebooks as background work: a source for the hosts, its own pill alo
   view.handleInput("x");
   expect(view.render(100).join("\n")).toMatch(/x again to interrupt/u);
   view.handleInput("x");
-  await until(() => calls.some(([u]) => u.endsWith("/api/kernel/interrupt")));
-  const post = calls.find(([u]) => u.endsWith("/api/kernel/interrupt"))?.[1];
-  expect(post.headers).toMatchObject({ "Marimo-Session-Id": "s1", "Marimo-Server-Token": "tok123" });
+  await until(() => calls.some(([u]) => u.endsWith("/notebooks/nb-s1/runtime/interrupt")));
+  const post = calls.find(([u]) => u.endsWith("/runtime/interrupt"))?.[1];
+  expect(post.headers).toMatchObject({ Authorization: "Bearer host-token" });
   view.dispose();
   // The run ends with an error: its row reads failed until the user's next message.
   server.feeds.at(-1)!(rest);
@@ -820,7 +801,7 @@ test.each(["approval", "acquire", "immediately before spawn"])("cell apply rejec
   const spawn = vi.fn((_command, args: string[]) => {
     const child = new NativeChild();
     queueMicrotask(() => {
-      child.stdout.write(args.includes("--help") ? "--url --session --code-file --stream" : "Help on package marimo._code_mode:\n    get_context(\n");
+      child.stdout.write(args.includes("--help") ? "--url --notebook --code-file --stream" : "Help on package marimo._code_mode:\n    get_context(\n");
       child.finish();
     });
     return child as unknown as ChildProcess;
@@ -842,7 +823,7 @@ test.each(["approval", "acquire", "immediately before spawn"])("cell apply rejec
     replace = () => {
       const f = nb.f as Followed;
       if (phase === "approval") replacement = { ...f, attachment: { ...f.attachment, sessionId: "new-consumer" } };
-      else if (phase === "acquire") replacement = { ...f, attachment: { ...f.attachment, pairSessionId: "new-pair-id" } };
+      else if (phase === "acquire") replacement = { ...f, attachment: { ...f.attachment, runtimeId: "new-runtime" } };
       else {
         const notebook = new NotebookState();
         notebook.ready = true;
@@ -917,16 +898,16 @@ test("native dispatch checks the live watcher when the ready document outlives i
   try {
     const nb = await followedNotebook(x); view = nb.view;
     const f: Followed = nb.f;
-    const before = { ...f, attachment: { ...f.attachment, pairSessionId: "sess-a" } };
+    const before = { ...f, attachment: { ...f.attachment, runtimeId: "rt-a" } };
     current = before;
     await x.fire("before_agent_start");
     const pending = x.tools.get("marimo_execute").execute("plain-native", { code: "must_not_run", notebook: "nb.py", yield_ms: 1000 });
     const child = await Promise.race([probe.promise, pending.then(() => { throw new Error("Exited before the CLI probe"); })]);
-    current = { ...before, attachment: { ...before.attachment, pairSessionId: "sess-b" } };
+    current = { ...before, attachment: { ...before.attachment, runtimeId: "rt-b" } };
     expect(update.mock.calls.at(-1)?.[0][0]).toBe(before);
     expect(current.notebook).toBe(before.notebook);
     expect(current.notebook.ready).toBe(true);
-    child.stdout.write("--url --session --code-file --stream");
+    child.stdout.write("--url --notebook --code-file --stream");
     child.finish();
     expect((await pending).details).toMatchObject({ state: "failed", summary: expect.stringContaining("Nothing was submitted") });
     expect(spawn.mock.calls.map(([, args]) => args.includes("--help"))).toEqual([true]);
@@ -941,7 +922,7 @@ test("native dispatch ignores shell lookalikes but still engages, publishes and 
   const host = new ExecutionHost({
     spawn: (_command, args) => {
       const child = new NativeChild();
-      if (args.includes("--help")) queueMicrotask(() => { child.stdout.write("--url --session --code-file --stream"); child.finish(); });
+      if (args.includes("--help")) queueMicrotask(() => { child.stdout.write("--url --notebook --code-file --stream"); child.finish(); });
       else children.push(child);
       return child as unknown as ChildProcess;
     },
@@ -1185,8 +1166,7 @@ test("the agent's changes show in the view until the user's next prompt", async 
   await until(() => section.entries(Date.now()).length > 0);
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(Date.now() + 5_000);
-  const tx = { op: "notebook-document-transaction", data: { op: "notebook-document-transaction", transaction: { source: "code-mode", changes: [{ type: "set-code", cellId: "PKri", code: "z = y / 1" }] } } };
-  server.feeds.at(-1)!(`data: ${JSON.stringify(tx)}\n\n`);
+  server.feeds.at(-1)!(marimo("notebook-document-transaction", { transaction: { source: "code-mode", changes: [{ type: "set-code", cellId: "PKri", code: "z = y / 1" }] } }));
   vi.useRealTimers();
   await section.open(section.entries(Date.now())[0].key, x.ui);
   const view = x.customs.at(-1)?.view;

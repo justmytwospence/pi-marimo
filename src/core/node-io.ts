@@ -1,14 +1,9 @@
 // The Io of a Node or Bun host (pi, opencode).
 
-import { access, readdir, readFile, realpath } from "node:fs/promises";
+import { access, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Cancellable, Io, StreamEnd } from "./io.ts";
-
-export function registryDir(env: NodeJS.ProcessEnv = process.env): string {
-  if (process.platform === "win32") return join(homedir(), ".marimo", "servers");
-  return join(env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "marimo", "servers");
-}
 
 export function alive(pid: unknown): boolean {
   if (typeof pid !== "number") return true;
@@ -26,56 +21,9 @@ export function hostsDir(env: NodeJS.ProcessEnv = process.env): string {
   return join(env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "marimo", "hosts-v1");
 }
 
-export function nodeIo(options: { registryDir?: string; fetch?: typeof fetch } = {}): Io {
+export function nodeIo(options: { fetch?: typeof fetch } = {}): Io {
   const doFetch = options.fetch ?? fetch;
   return {
-    async registryEntries() {
-      const dir = options.registryDir ?? registryDir();
-      let names: string[];
-      try {
-        names = await readdir(dir);
-      } catch {
-        return [];
-      }
-      const entries: unknown[] = [];
-      for (const name of names.filter((n) => n.endsWith(".json"))) {
-        try {
-          const entry = JSON.parse(await readFile(join(dir, name), "utf8")) as { pid?: unknown };
-          if (alive(entry.pid)) entries.push(entry);
-        } catch {
-          // A file being written or removed; skip it this round.
-        }
-      }
-      return entries;
-    },
-
-    async getJson(url, headers, timeoutMs) {
-      try {
-        const response = await doFetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
-        return response.ok ? await response.json() : undefined;
-      } catch {
-        return undefined;
-      }
-    },
-
-    async getText(url, headers, timeoutMs) {
-      try {
-        const response = await doFetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
-        return response.ok ? await response.text() : undefined;
-      } catch {
-        return undefined;
-      }
-    },
-
-    async postJson(url, headers, body, timeoutMs) {
-      try {
-        const response = await doFetch(url, { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) });
-        return response.ok ? await response.json() : undefined;
-      } catch {
-        return undefined;
-      }
-    },
-
     stream(url, headers, onText): Cancellable<StreamEnd> {
       const controller = new AbortController();
       const done = (async (): Promise<StreamEnd> => {

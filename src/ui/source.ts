@@ -76,9 +76,10 @@ export interface Unopened {
   state: string;
   /** Where the browser opens it, when there is a server. */
   url?: string | undefined;
-  /** Its server and the file it serves, which Enter opens headlessly (core/headless.ts). */
+  /** Its server, the file it serves and its notebook id, which Enter opens by starting its kernel. */
   server?: string | undefined;
   file?: string | undefined;
+  notebookId?: string | undefined;
 }
 
 export class NotebookSource {

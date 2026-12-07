@@ -17,7 +17,8 @@ function setup(): { nb: NotebookState; feed: (...events: SseEvent[]) => void } {
     ev("cell", { cell: { id: "a", code: "x = 1", name: "_", config: {} } }),
     ev("cell", { cell: { id: "b", code: "print(x)\nx", name: "_", config: {} } }),
     ev("document", { document: { order: ["a", "b"] } }),
-    ev("marimo", { marimo: { op: "kernel-ready" } }),
+    ev("runtime", { runtime: { id: "rt-1", state: { status: "ready" } } }),
+    ev("ready", {}),
   );
   return { nb, feed };
 }
@@ -68,9 +69,4 @@ describe("SessionDecoder host executions", () => {
     expect(nb.cells.get("b")?.console ?? []).toEqual([]);
   });
 
-  test("a server that still sends cell-op messages is not decoded twice", () => {
-    const decoder = new SessionDecoder();
-    expect(decoder.decode(ev("marimo", { marimo: { op: "cell-op", cell_id: "a", status: "running" } }))).toHaveLength(1);
-    expect(decoder.decode(exec("e1", "a", { status: "running" }))).toEqual([]);
-  });
 });

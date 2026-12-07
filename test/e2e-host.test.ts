@@ -1,5 +1,5 @@
-// Opt-in against a real marimo server (released or main): PI_MARIMO_LIVE_TEST=1. On a host-capable
-// marimo (main) it also checks the host protocol path; PI_MARIMO_LIVE_MARIMO picks the marimo command.
+// Opt-in against a real marimo server (0.26 or later): PI_MARIMO_LIVE_TEST=1. It follows, runs and
+// interrupts a notebook through the host API; PI_MARIMO_LIVE_MARIMO picks the marimo command.
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, onTestFinished, test } from "vitest";
@@ -38,40 +38,35 @@ if __name__ == "__main__":
     app.run()
 `;
 
-test.skipIf(!marimoEnabled())("follows, runs and interrupts a notebook on this marimo (host path when it has one)", async () => {
+test.skipIf(!marimoEnabled())("follows, runs and interrupts a notebook through the host API", async () => {
   const fixture = liveMarimoFixture();
   const file = join(fixture.dir, "nb.py");
   writeFileSync(file, NOTEBOOK);
-  // Only the pinned host lane requires the host protocol.
-  const requireHost = process.env.PI_MARIMO_REQUIRE_HOST === "1";
   const url = await fixture.start(file);
-  const sessionId = await fixture.attach(file, { requireNotebookId: requireHost });
+  const { notebookId } = await fixture.attach(file);
   fixture.watch();
-  const f = await fixture.follow(file, sessionId);
+  const f = await fixture.follow(file);
   await fixture.ready("watched notebook document", () => f.notebook.order.length === 3);
   expect(f.notebook.ordered().map((c) => c.code.split("\n")[0])).toEqual(["import time", "time.sleep(1)", "z = y + 1"]);
 
-  // Resolve the private host record before running.
-  const notebookId = f.attachment.notebookId;
-  if (requireHost) expect(notebookId).toBeTruthy();
-  const host = notebookId ? await fixture.ready("host protocol registration", () => fixture.findHost(url)) : undefined;
+  const host = await fixture.ready("host protocol registration", () => fixture.findHost(url));
   const findHost = async () => host;
-  const target = { url, sessionId: f.attachment.sessionId, ...(notebookId ? { notebookId } : {}) };
+  expect(f.attachment).toMatchObject({ notebookId, sessionId: `host-${notebookId}` });
+  const target = { url, notebookId };
   const [, slow, last] = f.notebook.ordered();
 
-  // Run everything through whichever path this marimo supports.
-  await runCells(target, f.notebook.ordered().map((c) => ({ id: c.id, code: c.code })), undefined, undefined, findHost);
+  await runCells(target, f.notebook.ordered().map((c) => ({ id: c.id })), undefined, findHost);
   await expect.poll(() => f.notebook.cells.get(last!.id)?.output, {
-    message: `Pi watcher received the last cell's result after the ${host ? "host" : "legacy"} run`, timeout: 15_000,
+    message: "Pi watcher received the last cell's result after the host run", timeout: 15_000,
   }).toMatchObject({ codeBlocks: expect.arrayContaining([{ source: "2" }]) });
   await expect.poll(() => f.notebook.cells.get(slow!.id)?.console?.map((line) => line.text), {
     message: "the slow cell published its stdout", timeout: 15_000,
   }).toContainEqual(expect.stringContaining("hello"));
 
   // And an interrupt, which must be accepted (a run of the slow cell is in flight or just ended).
-  await runCells(target, [{ id: slow!.id, code: slow!.code }], undefined, undefined, findHost);
-  await interruptKernel(target, undefined, undefined, findHost);
-  if (host && notebookId) {
+  await runCells(target, [{ id: slow!.id }], undefined, findHost);
+  await interruptKernel(target, undefined, findHost);
+  {
     // Pi attaches as an agent: marimo lists it on the notebook.
     const inbox = new PairInbox({ onMessage: () => {}, identity: "pi-marimo-e2e", findHost });
     onTestFinished(() => inbox.dispose());
@@ -116,5 +111,5 @@ test.skipIf(!marimoEnabled())("follows, runs and interrupts a notebook on this m
       }));
     } finally { inbox.dispose(); }
   }
-  if (host) expect(host.url).toContain("/api/marimo/v1");
+  expect(host.url).toContain("/api/marimo/v1");
 }, 180_000);

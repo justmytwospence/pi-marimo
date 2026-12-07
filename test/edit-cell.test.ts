@@ -13,7 +13,7 @@ function fixture() {
   const reconcile = vi.fn();
   const tx = (code: string) => nb.apply("notebook-document-transaction", { transaction: { source: "code-mode", changes: [{ type: "set-code", cellId: "a", code }] } });
   const execute = vi.fn<ScratchExecute>();
-  const service = new EditCellService({ target: { url: "http://fixture", sessionId: "session" }, notebook: nb, isCurrent: () => current, reconcile, execute });
+  const service = new EditCellService({ target: { url: "http://fixture", sessionId: "session", notebookId: "nb" }, notebook: nb, isCurrent: () => current, reconcile, execute });
   return { nb, service, execute, reconcile, tx, changeSession: () => { current = false; } };
 }
 function receipt(script: string, onEvent: (e: ScratchEvent) => void, canonicalCode: string) {
@@ -30,7 +30,7 @@ describe("single-attempt saves", () => {
   });
   test("strict compare in edit-only context; post-exit canonical receipt defers attribution", async () => {
     const f = fixture();
-    f.execute.mockImplementation(async (_, script, __, emit) => {
+    f.execute.mockImplementation(async (_, script, emit) => {
       expect(script).toContain('ctx.cells[_args["cellId"]].code != _args["expectedCode"]');
       expect(script).toContain('ctx.edit_cell(_args["cellId"], code=_args["code"])');
       expect(script).not.toContain("run_cell");
@@ -49,14 +49,14 @@ describe("single-attempt saves", () => {
   });
   test("no-op receipt needs no transaction, and leaves no attribution exemption", async () => {
     const f = fixture();
-    f.execute.mockImplementation(async (_, script, __, emit) => { receipt(script, emit, "x = 1"); return ok; });
+    f.execute.mockImplementation(async (_, script, emit) => { receipt(script, emit, "x = 1"); return ok; });
     await f.service.saveCell("a", "x = 1", "x = 1");
     f.tx("x = 2"); f.tx("x = 1");
     expect(f.nb.agentChanges.has("a")).toBe(true);
   });
   test("unrelated pending transactions remain agent edits", async () => {
     const f = fixture();
-    f.execute.mockImplementation(async (_, script, __, emit) => {
+    f.execute.mockImplementation(async (_, script, emit) => {
       f.tx("unrelated = 1"); f.tx("x = 2"); receipt(script, emit, "x = 2"); return ok;
     });
     await f.service.saveCell("a", "x=2", "x = 1");
@@ -81,7 +81,7 @@ describe("single-attempt saves", () => {
   });
   test("canonical mismatch is unknown and releases all candidates", async () => {
     const f = fixture();
-    f.execute.mockImplementation(async (_, script, __, emit) => { f.tx("other = 1"); receipt(script, emit, "x = 2"); return ok; });
+    f.execute.mockImplementation(async (_, script, emit) => { f.tx("other = 1"); receipt(script, emit, "x = 2"); return ok; });
     await expect(f.service.saveCell("a", "x=2", "x = 1")).rejects.toThrow("outcome unknown");
     expect(f.nb.agentChanges.has("a")).toBe(true);
     expect(f.execute).toHaveBeenCalledTimes(1);
@@ -89,7 +89,7 @@ describe("single-attempt saves", () => {
   test("no transaction can reconcile read-only to receipt", async () => {
     const f = fixture();
     f.reconcile.mockImplementation(() => { f.nb.cells.get("a")!.code = "x = 2"; });
-    f.execute.mockImplementation(async (_, script, __, emit) => { receipt(script, emit, "x = 2"); return ok; });
+    f.execute.mockImplementation(async (_, script, emit) => { receipt(script, emit, "x = 2"); return ok; });
     await expect(f.service.saveCell("a", "x=2", "x = 1")).resolves.toMatchObject({ canonicalCode: "x = 2" });
     expect(f.reconcile).toHaveBeenCalledOnce();
   });
@@ -107,7 +107,7 @@ describe("single-attempt saves", () => {
   });
   test("session changes after submission fail and release attribution", async () => {
     const f = fixture();
-    f.execute.mockImplementation(async (_, script, __, emit) => { f.tx("x = 2"); receipt(script, emit, "x = 2"); f.changeSession(); return ok; });
+    f.execute.mockImplementation(async (_, script, emit) => { f.tx("x = 2"); receipt(script, emit, "x = 2"); f.changeSession(); return ok; });
     await expect(f.service.saveCell("a", "x=2", "x = 1")).rejects.toThrow("session changed");
     expect(f.nb.agentChanges.has("a")).toBe(true);
   });
@@ -116,7 +116,7 @@ describe("single-attempt saves", () => {
     try {
       const f = fixture();
       let signal!: AbortSignal;
-      f.execute.mockImplementation(async (_, __, ___, ____, s) => { signal = s; f.tx("agent = 2"); return new Promise(() => {}); });
+      f.execute.mockImplementation(async (_, __, ___, s) => { signal = s; f.tx("agent = 2"); return new Promise(() => {}); });
       const save = f.service.saveCell("a", "x=2", "x = 1");
       const failure = expect(save).rejects.toThrow("outcome unknown");
       await vi.advanceTimersByTimeAsync(120_000);
@@ -141,7 +141,7 @@ describe("explicit checked run", () => {
     const f = fixture();
     let finish!: (value: ScratchResult) => void;
     let signal!: AbortSignal;
-    f.execute.mockImplementation((_, script, __, emit, requestSignal) => {
+    f.execute.mockImplementation((_, script, emit, requestSignal) => {
       expect(script).toContain('ctx.cells[_args["cellId"]].code != _args["canonicalCode"]');
       expect(script).toContain('ctx.run_cell(_args["cellId"])');
       expect(script).not.toContain("edit_cell");
@@ -163,7 +163,7 @@ describe("explicit checked run", () => {
     try {
       const f = fixture();
       let signal!: AbortSignal;
-      f.execute.mockImplementation(async (_, script, __, emit, s) => {
+      f.execute.mockImplementation(async (_, script, emit, s) => {
         signal = s;
         emit({ stream: "stdout", text: /pi-marimo-run-[a-f0-9-]+:accepted/u.exec(script)![0] });
         return new Promise(() => {});
@@ -178,7 +178,7 @@ describe("explicit checked run", () => {
   });
   test("session change before acceptance rejects the run without replay", async () => {
     const f = fixture();
-    f.execute.mockImplementation(async (_, script, __, emit) => {
+    f.execute.mockImplementation(async (_, script, emit) => {
       f.changeSession();
       emit({ stream: "stdout", text: /pi-marimo-run-[a-f0-9-]+:accepted/u.exec(script)![0] });
       return ok;
@@ -203,7 +203,7 @@ describe("explicit checked run", () => {
 describe("deleteCell", () => {
   test("deletes in code mode only when the code still matches, with one attempt", async () => {
     const f = fixture();
-    f.execute.mockImplementation(async (_, script, __, emit) => {
+    f.execute.mockImplementation(async (_, script, emit) => {
       expect(script).toContain('ctx.cells[_args["cellId"]].code != _args["expectedCode"]');
       expect(script).toContain('ctx.delete_cell(_args["cellId"])');
       expect(script).not.toContain("run_cell");

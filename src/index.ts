@@ -32,7 +32,6 @@ import { notebookCompactionContext } from "./core/compaction-context.ts";
 import { captureConnectionDiagnostics, connectionDiagnostics } from "./core/connection-diagnostics.ts";
 import { basename } from "./core/io.ts";
 import { nodeIo } from "./core/node-io.ts";
-import { HeadlessSessions, ownHeadlessSessions } from "./core/headless.ts";
 import { ownExecutions, stripScratchLens } from "./core/execution.ts";
 import { outputLeaves, type CellOutput } from "./core/output.ts";
 import { COMPLETION_MESSAGE, EXECUTIONS_MESSAGE, ExecutionSession, normalizeExecutionConfig, registerExecutionTools } from "./executions.ts";
@@ -47,7 +46,7 @@ import { PairInbox } from "./core/pair-inbox.ts";
 import { HerdrHold } from "./herdr.ts";
 import { ACTIVITY_CHANGED, ACTIVITY_GONE, ACTIVITY_HOST, ACTIVITY_SECTION, stoppable } from "./activity.ts";
 import { FULL_SCREEN } from "./frame.ts";
-import { interruptKernel, runCells, runScratch, setUiValues } from "./core/kernel.ts";
+import { interruptKernel, runCells, runScratch, setUiValues, startRuntime } from "./core/kernel.ts";
 import { callFunction, downloadCsv, fileText } from "./core/table-rpc.ts";
 import { cellTitle } from "./ui/titles.ts";
 import { WidgetSender } from "./ui/widgets.ts";
@@ -349,7 +348,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
   pi.events?.on("bg:killed", (data) => {
     const paths = bg.killed((data as { id?: unknown } | undefined)?.id);
     for (const f of watcher?.followed() ?? []) {
-      if (paths.includes(f.attachment.path) && f.connection === "connected" && kernelBusy(f)) void interruptKernel(f.attachment, process.env.MARIMO_TOKEN).catch(() => undefined);
+      if (paths.includes(f.attachment.path) && f.connection === "connected" && kernelBusy(f)) void interruptKernel(f.attachment).catch(() => undefined);
     }
   });
   pi.events?.on("bg:tasks", (data) => {
@@ -364,7 +363,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
   const widgetSender = new WidgetSender(
     (target, id, value) => {
       const f = watcher?.followed().find((o) => o.attachment.url === target.url && o.attachment.sessionId === target.sessionId) ?? watcher?.followed().find((o) => o.attachment.url === target.url);
-      return f ? withEditor(f, (t) => setUiValues(t, [id], [value], process.env.MARIMO_TOKEN)) : setUiValues(target, [id], [value], process.env.MARIMO_TOKEN);
+      return setUiValues(f?.attachment ?? target, [id], [value], process.env.MARIMO_TOKEN);
     },
     120,
     (e) => ctxRef?.ui.notify(`marimo: could not set the widget: ${e instanceof Error ? e.message : String(e)}`, "warning"),
@@ -378,12 +377,6 @@ export default function piMarimo(pi: ExtensionAPI): void {
     return undefined;
   };
   const tokenOpt = process.env.MARIMO_TOKEN ? { token: process.env.MARIMO_TOKEN } : {};
-  let headless = new HeadlessSessions();
-  // Function-call results come back only to the session that asked: from Pi's own sessions, into the notebook's state.
-  const onHeadlessMessage: NonNullable<HeadlessSessions["onMessage"]> = (url, file, op, data) => {
-    const f = watcher?.followed().find((o) => o.attachment.url === url && o.attachment.path === file);
-    f?.notebook.apply(op, data);
-  };
   const engageExecution = (f: Followed) => {
     if (!watcher) return;
     const before = watcher.engaged().length;
@@ -396,7 +389,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
     followed: () => watcher?.followed() ?? [],
     command: (f, settings, cwd) => executionCommand({ execution: settings.execution, server: config.server }, cwd, ownServers().find(f.attachment.url)),
     // The official CLI uses the already selected session; do not create/retry a mutation on another kernel.
-    acquireTarget: async (f) => ({ url: f.attachment.url, sessionId: f.attachment.sessionId, ...(f.attachment.pairSessionId ? { pairSessionId: f.attachment.pairSessionId } : {}), ...(f.attachment.notebookId ? { notebookId: f.attachment.notebookId } : {}) }),
+    acquireTarget: async (f) => ({ url: f.attachment.url, sessionId: f.attachment.sessionId, notebookId: f.attachment.notebookId, runtimeId: f.attachment.runtimeId }),
     engage: engageExecution,
     onChange: () => schedule(),
     agentBusy: () => ctxRef?.isIdle() === false,
@@ -428,25 +421,6 @@ export default function piMarimo(pi: ExtensionAPI): void {
     const activity = executions.activity(f);
     return { ...activity, detail: activity.detail.filter(part => part !== "executing Python" || !kernelBusy(f)) };
   };
-  /**
-   * Runs a kernel action as an editor of the notebook. marimo refuses actions (403, or 500 for a gone
-   * consumer) from a session id whose browser tab has closed, which leaves the notebook with no one
-   * allowed to run it; Pi then opens the notebook itself (a headless session, as `/marimo edit` does)
-   * and acts through that.
-   */
-  const withEditor = async <T,>(f: Followed, act: (target: { url: string; sessionId: string }) => Promise<T>): Promise<T> => {
-    const own = headless.has(f.attachment.url, f.attachment.path)
-      ? await headless.attach(f.attachment.url, f.attachment.path, process.env.MARIMO_TOKEN).catch(() => undefined)
-      : undefined;
-    const first = own ? { url: f.attachment.url, sessionId: own } : f.attachment;
-    try {
-      return await act(first);
-    } catch (e) {
-      if (own || !/marimo answered (403|500)/u.test(e instanceof Error ? e.message : String(e))) throw e;
-      const sessionId = await headless.attach(f.attachment.url, f.attachment.path, process.env.MARIMO_TOKEN);
-      return act({ url: f.attachment.url, sessionId });
-    }
-  };
   // Inline mutations use the followed session directly, without opening a competing editor.
   // Drafts and services remain bound to that notebook/session identity.
   const editors = new InlineEditorManager();
@@ -475,20 +449,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
     const notebook = f.notebook;
     const current = () => watcher?.followed().some(o => o.notebook === notebook && o.connection === "connected" && o.notebook.ready && o.attachment.url === url && o.attachment.path === path && o.attachment.sessionId === sessionId);
     if (!current()) throw new Error("Notebook session changed; your draft is kept");
-    return { url, sessionId };
-  };
-  // runScratch refreshes authentication by reposting on 401/403. That is useful for
-  // ordinary scratch work, but editor mutations must never be submitted twice.
-  const executeOnce: ScratchExecute = (target, code, token, onEvent, signal) => {
-    let submitted = false;
-    const fetchOnce: NonNullable<Parameters<typeof runScratch>[5]> = async (url, init) => {
-      if (init.method === "POST") {
-        if (submitted) throw new Error("Request rejected; outcome unknown (not retried)");
-        submitted = true;
-      }
-      return fetch(url, init);
-    };
-    return runScratch(target, code, token, onEvent, signal, fetchOnce);
+    return { url, sessionId, notebookId: f.attachment.notebookId };
   };
   const editorService = async (f: Followed): Promise<EditCellService> => {
     const notebook = f.notebook;
@@ -505,7 +466,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
     if (previous?.target.sessionId === target.sessionId) return previous.service;
     previous?.service.dispose();
     const service = new EditCellService({
-      target, notebook, isCurrent, execute: executeOnce, token: process.env.MARIMO_TOKEN,
+      target, notebook, isCurrent, execute: runScratch,
       onRunError: error => ctxRef?.ui.notify(`marimo: ${error.message}`, "warning"),
       reconcile: async () => {
         if (!isCurrent()) return;
@@ -517,7 +478,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
         reconciliations.add(controller);
         try {
           // Read source only; no edit/run calls and no mutation replay on uncertainty.
-          const result = await executeOnce(target, `import json\nimport marimo._code_mode as cm\n_codes = {}\nasync with cm.get_context() as ctx:\n    for _id in ${pythonJson(ids)}:\n        try:\n            _codes[_id] = ctx.cells[_id].code\n        except KeyError:\n            _codes[_id] = None\nprint(${pythonJson(marker)} + json.dumps(_codes))\n`, process.env.MARIMO_TOKEN, event => {
+          const result = await runScratch(target, `import json\nimport marimo._code_mode as cm\n_codes = {}\nasync with cm.get_context() as ctx:\n    for _id in ${pythonJson(ids)}:\n        try:\n            _codes[_id] = ctx.cells[_id].code\n        except KeyError:\n            _codes[_id] = None\nprint(${pythonJson(marker)} + json.dumps(_codes))\n`, event => {
             if (event.stream === "stdout" && event.text.startsWith(marker)) codes = JSON.parse(event.text.slice(marker.length));
           }, controller.signal);
           // Never replace a newer SSE document with an older read snapshot.
@@ -548,7 +509,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
     if (previous?.target.sessionId === target.sessionId) return previous.client;
     previous?.client.dispose();
     const client = new PackageClient({ target, filename: path, notebook, isCurrent,
-      isConnected: () => f.connection === "connected", executeOnce, token: process.env.MARIMO_TOKEN,
+      isConnected: () => f.connection === "connected", executeOnce: runScratch,
       reconcile: () => { schedule(); },
     });
     packageClients.set(notebook, { client, target, isCurrent });
@@ -574,10 +535,10 @@ export default function piMarimo(pi: ExtensionAPI): void {
       terminal.write(`\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`);
     },
     followed: () => watcher?.followed() ?? [],
-    interrupt: (f) => withEditor(f, (t) => interruptKernel({ ...t, ...(f.attachment.notebookId ? { notebookId: f.attachment.notebookId } : {}) }, process.env.MARIMO_TOKEN)),
+    interrupt: (f) => interruptKernel(f.attachment),
     executionActivity,
     openInBrowser: (f) => openUrl(`${f.attachment.url}/?file=${encodeURIComponent(f.attachment.path)}`),
-    run: (f, cells) => withEditor(f, (t) => runCells({ ...t, ...(f.attachment.notebookId ? { notebookId: f.attachment.notebookId } : {}) }, cells, process.env.MARIMO_TOKEN)),
+    run: (f, cells) => runCells(f.attachment, cells),
     servers: (f) => [...bg.servers(f.attachment.path), ...(ownServers().find(f.attachment.url) ? ["started by Pi"] : [])],
     stopServers: (f) => bg.stopServers(f.attachment.path) + (ownServers().stop(f.attachment.url) ? 1 : 0),
     lastRun: (f) => source.lastRun(f),
@@ -592,7 +553,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
       const idle = ctxRef?.isIdle() !== false;
       pi.sendUserMessage(askMessage(text, f, cell, ctxRef?.cwd ?? ""), idle ? undefined : { deliverAs: "followUp" });
     },
-    scratch: (f, code, onEvent, signal) => withEditor(f, (t) => runScratch(t, code, process.env.MARIMO_TOKEN, onEvent, signal)),
+    scratch: (f, code, onEvent, signal) => runScratch(f.attachment, code, onEvent, signal),
     setWidget: (f, cell, w, value) => {
       f.notebook.setUserValue(cell.id, w.objectId, w.label, value);
       widgetSender.set(f.attachment, w.objectId, value);
@@ -604,7 +565,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
     },
     unmark: (f, id) => unmarkSelection(f, id, process.env.MARIMO_TOKEN ? { token: process.env.MARIMO_TOKEN } : {}),
     table: {
-      call: (f, id, fn, args) => withEditor(f, (t) => callFunction({ attachment: t, notebook: f.notebook }, id, fn, args, tokenOpt)),
+      call: (f, id, fn, args) => callFunction({ attachment: f.attachment, notebook: f.notebook }, id, fn, args, tokenOpt),
       file: (f, ref) => fileText(f, ref, tokenOpt),
     },
     setTableSelection: (f, cell, objectId, value) => {
@@ -685,8 +646,8 @@ export default function piMarimo(pi: ExtensionAPI): void {
     unopened: () => unopened(),
     openUrl,
     openUnopened: async (u) => {
-      if (!u.server || !u.file) return;
-      await attachWaiting({ url: u.server, path: u.file });
+      if (!u.server || !u.file || !u.notebookId) return;
+      await attachWaiting({ url: u.server, path: u.file, notebookId: u.notebookId });
       const f = watcher?.followed().find((o) => o.attachment.path === u.file || o.canonicalPath === u.file);
       if (f) await openView(notebookKey(f), ctxRef?.ui);
     },
@@ -715,13 +676,13 @@ export default function piMarimo(pi: ExtensionAPI): void {
   /** The followed notebooks this session uses, the current one first. */
   const mine = () => (watcher?.followed() ?? []).filter((f) => f.engaged);
 
-  /** Opens a waiting notebook's session without a browser and waits for that exact session to be followed. */
-  const attachWaiting = async (w: Pick<Waiting, "url" | "path">): Promise<void> => {
+  /** Starts a waiting notebook's kernel without a browser and waits for it to be followed. */
+  const attachWaiting = async (w: Pick<Waiting, "url" | "path" | "notebookId">): Promise<void> => {
     const owner = watcher;
     if (!owner) throw new Error("Notebook watcher is unavailable");
-    const sessionId = await headless.attach(w.url, w.path, process.env.MARIMO_TOKEN);
-    if (watcher !== owner || !await owner.waitForReady({ url: w.url, path: w.path, sessionId }, 3000) || watcher !== owner) {
-      throw new Error(`Could not follow the ready notebook at ${w.url} (${w.path}, session ${sessionId}); no action was sent`);
+    await startRuntime({ url: w.url, notebookId: w.notebookId });
+    if (watcher !== owner || !await owner.waitForReady({ url: w.url, path: w.path }, 15_000) || watcher !== owner) {
+      throw new Error(`Could not follow ${w.path} at ${w.url} after starting its kernel; no action was sent`);
     }
   };
   /**
@@ -763,7 +724,16 @@ export default function piMarimo(pi: ExtensionAPI): void {
             server = await ownServers().start({ command, file: abs, cwd: ctx.cwd });
           }
           url = server.url;
-          await attachWaiting({ url: server.url, path: abs });
+          // marimo announces the new server's notebook when the catalog reconnects.
+          let started: Waiting | undefined;
+          for (const end = Date.now() + 15_000; !started && Date.now() < end && watcher;) {
+            watcher.refresh();
+            await watcher.settle(3000);
+            started = watcher.waiting().find((w) => w.canonicalPath === real || w.path === abs);
+            if (!started) await new Promise((r) => setTimeout(r, 300));
+          }
+          if (!started) throw new Error(`marimo started ${basename(abs)} at ${server.url}, but its notebook did not appear`);
+          await attachWaiting(started);
         }
         f = await follow(10);
       }
@@ -783,12 +753,13 @@ export default function piMarimo(pi: ExtensionAPI): void {
   const waitingFor = (targets: ReturnType<typeof pairTargets>): Waiting[] => {
     const out = new Map<string, Waiting>();
     for (const t of targets) {
-      if (t.unresolved || (!t.url && !t.file)) continue;
+      if (t.unresolved || (!t.url && !t.file && !t.notebook)) continue;
       for (const w of watcher?.waiting() ?? []) {
         const file = t.file;
         const fileOk = !file || w.path === file || w.canonicalPath === file || w.path.endsWith(`/${file}`) || w.canonicalPath.endsWith(`/${file}`);
         const urlOk = !t.url || sameServer(t.url, w.url);
-        if (fileOk && urlOk) out.set(`${w.url}\0${w.path}`, w);
+        const notebookOk = !t.notebook || t.notebook === w.notebookId;
+        if (fileOk && urlOk && notebookOk) out.set(`${w.url}\0${w.path}`, w);
       }
     }
     return [...out.values()];
@@ -799,7 +770,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
     if (!watcher) return [];
     const out: Unopened[] = [];
     const waiting = watcher.waiting();
-    for (const w of waiting) out.push({ key: `waiting:${w.url}\0${w.canonicalPath}`, path: w.canonicalPath, where: shortWhere(w.url), state: "not open", url: waitingUrl(w), server: w.url, file: w.path });
+    for (const w of waiting) out.push({ key: `waiting:${w.url}\0${w.canonicalPath}`, path: w.canonicalPath, where: shortWhere(w.url), state: "not open", url: waitingUrl(w), server: w.url, file: w.path, notebookId: w.notebookId });
     const { mode } = watcher;
     if (mode.kind === "pinned") {
       const open = new Set([...watcher.followed().flatMap((f) => [f.attachment.path, f.canonicalPath]), ...waiting.flatMap((w) => [w.path, w.canonicalPath, w.pinned ?? w.path])]);
@@ -938,14 +909,12 @@ export default function piMarimo(pi: ExtensionAPI): void {
     preferences.configure(config.view, message => ctx.ui.notify(message, "warning"));
     setIcons(config.view.icons !== false);
     const maxNotebooks = Math.max(1, Math.min(32, Math.floor(Number(config.maxNotebooks) || DEFAULT_CONFIG.maxNotebooks)));
-    watcher = new MarimoWatcher({ io: nodeIo(), cwd: ctx.cwd, token: process.env.MARIMO_TOKEN, maxNotebooks, onChange: schedule });
+    watcher = new MarimoWatcher({ io: nodeIo(), cwd: ctx.cwd, maxNotebooks, onChange: schedule });
     const branch = ctx.sessionManager.getBranch() as Entry[];
     watcher.mode = savedMode(branch) ?? { kind: "auto" };
     watcher.engage(savedEngaged(branch));
     watcher.include(savedIncluded(branch));
     watcher.start();
-    headless = ownHeadlessSessions();
-    headless.onMessage = onHeadlessMessage;
     executions.start(ctx, config);
     executions.update(watcher.followed());
     if (ctx.mode === "tui") {
@@ -966,7 +935,6 @@ export default function piMarimo(pi: ExtensionAPI): void {
     cellOperations.clearKernelInspections();
     executions.shutdown();
     pairInbox.dispose();
-    headless.onMessage = undefined;
     editors.dispose();
     disposeEditServices();
     widgetSender.dispose();
@@ -998,8 +966,6 @@ export default function piMarimo(pi: ExtensionAPI): void {
     if (previousContext?.mode === "tui") pi.events?.emit(ACTIVITY_GONE, { id: source.section.id });
     ownPill.dispose();
     source.resetHosts();
-    // A session on a server Pi started stays open, as the server does: a reload must not end its kernel.
-    headless.closeAll((url) => ownServers().find(url) !== undefined || ownExecutions().needsKernel(url));
     await previousWatcher?.stop();
     for (let i = 0; i < lastStatus.length; i++) previousContext?.ui.setStatus(statusKey(i), undefined);
     previousContext?.ui.setStatus(LENS_STATUS_KEY, undefined);
@@ -1354,7 +1320,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
           followed = matches;
         }
         const observed = captureConnectionDiagnostics(followed);
-        const sessions = await watcher.list({ strict: true }).then(rows => Promise.all(rows.map(async row => ({
+        const sessions = await watcher.list().then(rows => Promise.all(rows.map(async row => ({
           ...row, path: await realpath(row.path).catch(() => row.path),
         })))).catch(() => undefined);
         pi.sendMessage({ customType: "pi-marimo-diagnostics", content: connectionDiagnostics(observed, sessions), display: true }, { triggerTurn: false });
@@ -1366,9 +1332,9 @@ export default function piMarimo(pi: ExtensionAPI): void {
         return;
       }
       // A checklist: pick notebooks to pin one at a time, then Done.
-      const open = [...new Map((await watcher.list()).map((n) => [n.path, n])).values()];
+      const open: Array<{ url: string; path: string }> = [...new Map((await watcher.list()).map((n) => [n.path, n])).values()];
       const pinned = new Set(watcher.mode.kind === "pinned" ? watcher.mode.paths : []);
-      for (const p of pinned) if (!open.some((n) => n.path === p)) open.push({ url: "", sessionId: "", path: p });
+      for (const p of pinned) if (!open.some((n) => n.path === p)) open.push({ url: "", path: p });
       const done = "Done";
       const auto = `Auto: every notebook open under ${ctx.cwd}`;
       const off = "Off";

@@ -199,7 +199,7 @@ describe("independent progress snapshots", () => {
 describe("notebook state from a recorded stream", () => {
   test("tracks the running cell and its section", () => {
     // Stop while lEQa (under "## Slow model fit") is running.
-    const nb = replay("kiosk-run.sse", (op, data) => op === "cell-op" && data.cell_id === "lEQa" && data.status === "running");
+    const nb = replay("host-run.sse", (op, data) => op === "cell-op" && data.cell_id === "lEQa" && data.status === "running");
     const run = nb.running();
     expect(run?.cell.id).toBe("lEQa");
     expect(run?.section).toEqual(["Data loading", "Slow model fit"]);
@@ -207,7 +207,7 @@ describe("notebook state from a recorded stream", () => {
   });
 
   test("after the run: errors, defs, idle", () => {
-    const nb = replay("kiosk-run.sse");
+    const nb = replay("host-run.sse");
     expect(nb.running()).toBeUndefined();
     expect(nb.errors().map((c) => [c.id, c.error])).toEqual([["PKri", "ZeroDivisionError: division by zero"]]);
     expect(nb.defs.get("lEQa")).toEqual(["y"]);
@@ -215,7 +215,7 @@ describe("notebook state from a recorded stream", () => {
   });
 
   test("document transactions: browser edits, creates, reorders", () => {
-    const nb = replay("kiosk-run.sse");
+    const nb = replay("host-run.sse");
     nb.apply("notebook-document-transaction", {
       transaction: {
         source: "frontend",
@@ -293,7 +293,7 @@ describe("the browser respelling markdown cells", () => {
 
 describe("render", () => {
   test("status line while running", () => {
-    const nb = replay("kiosk-run.sse", (op, data) => op === "cell-op" && data.cell_id === "lEQa" && data.status === "running");
+    const nb = replay("host-run.sse", (op, data) => op === "cell-op" && data.cell_id === "lEQa" && data.status === "running");
     const since = nb.running()!.since!;
     expect(statusText(statusParts(nb, attachment, "connected", since + 12_400))).toBe(
       "marimo: nb.py · :2799 · running Data loading › Slow model fit (12s) · 1 queued",
@@ -307,14 +307,14 @@ describe("render", () => {
   });
 
   test("status line names the first error", () => {
-    const nb = replay("kiosk-run.sse");
+    const nb = replay("host-run.sse");
     expect(statusText(statusParts(nb, attachment, "connected"))).toMatch(/ · 1 error: [^·]+ \(ZeroDivisionError\)$/);
     const two = statusText({ notebook: "nb.py", connection: "connected", queued: 0, errors: 2, firstError: "Fit (KeyError)" });
     expect(two).toBe("marimo: nb.py · 2 errors: Fit (KeyError) +1");
   });
 
   test("snapshot outline", () => {
-    const text = snapshot([{ notebook: replay("kiosk-run.sse"), attachment }]);
+    const text = snapshot([{ notebook: replay("host-run.sse"), attachment }]);
     expect(text).toContain("# Data loading  [MJUe]");
     expect(text).toContain("## Slow model fit  [bkHC]");
     expect(text).toContain("  PKri: defines z -- ERROR ZeroDivisionError: division by zero");
@@ -344,7 +344,7 @@ describe("render", () => {
     const { header, notebooks, footer } = snapshotSections(entries, { now: 2000 });
     expect([...header, "", ...notebooks[0]!.lines, ...footer].join("\n")).toBe(expected);
     expect(notebooks[0]!.key).toBe(JSON.stringify([attachment.url, attachment.path, attachment.sessionId]));
-    expect(snapshotSections([{ notebook: nb, attachment: { ...attachment, pairSessionId: "cli-alias", notebookId: "registry-label" } }]).notebooks[0]!.key).toBe(notebooks[0]!.key);
+    expect(snapshotSections([{ notebook: nb, attachment: { ...attachment, runtimeId: "cli-alias", notebookId: "registry-label" } }]).notebooks[0]!.key).toBe(notebooks[0]!.key);
     expect(snapshot(entries, { now: 3900 })).toContain("RUNNING 2s");
     expect(snapshot(entries, { now: 3900, runningTime: "started" })).toBe(expected.replace("RUNNING 1s", "RUNNING since 1970-01-01T00:00:01.000Z"));
   });
@@ -373,7 +373,7 @@ describe("render", () => {
   });
 
   test("several notebooks: the current one in full, the others as short outlines", () => {
-    const current = replay("kiosk-run.sse");
+    const current = replay("host-run.sse");
     const other = new NotebookState();
     other.apply("kernel-ready", {
       cell_ids: ["m1", "a", "m2", "b", "c"],
@@ -470,6 +470,14 @@ PY`;
     expect(pairTargets("ls -la")).toEqual([]);
   });
 
+  test("marimo pair execute --notebook names a notebook by its host id", () => {
+    expect(pairTargets(`marimo pair execute --url http://127.0.0.1:2718 --notebook nb-1 --code-file -`)).toEqual([{ url: "http://127.0.0.1:2718", notebook: "nb-1" }]);
+    expect(pairTargets(`marimo pair execute --notebook "$ID" -c x`)).toEqual([{ unresolved: true }]);
+    expect(pairDispatchTargets(`marimo pair execute --url http://h:1 --notebook=nb-2 -c x && marimo pair execute --notebook nb-3 -c y`)).toEqual([
+      { url: "http://h:1", notebook: "nb-2" }, { notebook: "nb-3" },
+    ]);
+  });
+
   test("dispatches parse command positions, quoted words, wrappers and chains", () => {
     const command = `X=1 '/opt/my tools/marimo' pair execute --url 'http://host:1' --file 'a notebook.py' --code 'print("execute-code.sh --file b.py")'; echo 'execute-code.sh --file ignored' # example
 uv run -- marimo pair execute --session=s1 && sh -- '/some path/execute-code.sh' --url=http://host:2 || bash execute-code.sh --file c.py | /bin/execute-code.sh --file d.py`;
@@ -495,7 +503,7 @@ uv run -- marimo pair execute --session=s1 && sh -- '/some path/execute-code.sh'
 
 describe("the kernel hold after a turn", async () => {
   const { KernelHold } = await import("../src/core/hold.js");
-  const running = () => replay("kiosk-run.sse", (op, data) => op === "cell-op" && data.cell_id === "lEQa" && data.status === "running");
+  const running = () => replay("host-run.sse", (op, data) => op === "cell-op" && data.cell_id === "lEQa" && data.status === "running");
   const followed = (notebook: NotebookState, touchedAt: number, connection: "connected" | "disconnected" = "connected") =>
     [{ attachment, notebook, connection, current: true, touchedAt }];
 
@@ -506,7 +514,7 @@ describe("the kernel hold after a turn", async () => {
     expect(hold.end(followed(nb, 1500), 2000)).toEqual({ kind: "held", value: "nb.py: Slow model fit" });
     expect(hold.active).toBe(true);
     expect(hold.update(followed(nb, 1500), 2500)).toEqual({ kind: "none" });
-    const done = replay("kiosk-run.sse");
+    const done = replay("host-run.sse");
     expect(hold.update(followed(done, 1500), 2000 + 75_000)).toEqual({ kind: "finished", title: "nb.py finished", body: "ran 1m15s · 1 error" });
     expect(hold.active).toBe(false);
   });
@@ -516,7 +524,7 @@ describe("the kernel hold after a turn", async () => {
     hold.begin(1000);
     expect(hold.end(followed(running(), 500), 2000)).toEqual({ kind: "none" });
     hold.begin(3000);
-    expect(hold.end(followed(replay("kiosk-run.sse"), 3500), 4000)).toEqual({ kind: "none" });
+    expect(hold.end(followed(replay("host-run.sse"), 3500), 4000)).toEqual({ kind: "none" });
     // A turn end without a seen start (an extension reloaded mid-turn) holds nothing.
     expect(hold.end(followed(running(), 3500), 5000)).toEqual({ kind: "none" });
   });
@@ -527,7 +535,7 @@ describe("the kernel hold after a turn", async () => {
     expect(hold.paths).toEqual([]);
     hold.end(followed(running(), 1500), 2000);
     expect(hold.paths).toEqual([attachment.path]);
-    hold.update(followed(replay("kiosk-run.sse"), 1500), 3000);
+    hold.update(followed(replay("host-run.sse"), 1500), 3000);
     expect(hold.paths).toEqual([]);
   });
 

@@ -10,6 +10,7 @@ import type { Io, StreamEnd } from "../src/core/io.js";
 import { nodeIo } from "../src/core/node-io.js";
 import { NotebookState } from "../src/core/notebook.js";
 import type { Followed } from "../src/core/watcher.js";
+import { hostRecord, marimo, snapshot } from "./host-frames.js";
 import { COMPLETION_MESSAGE, EXECUTION_ENTRY, ExecutionSession, normalizeExecutionConfig, registerExecutionTools, type ExecutionContext } from "../src/executions.js";
 
 class Child extends EventEmitter {
@@ -53,7 +54,7 @@ async function until(check: () => boolean): Promise<void> {
 function notebook(path = "/w/fit.py", url = "http://localhost:2799", sessionId = "kernel"): Followed {
   const state = new NotebookState(() => {});
   state.ready = true;
-  return { attachment: { path, url, sessionId }, canonicalPath: path, connection: "connected", notebook: state, current: true, touchedAt: 1, engaged: true };
+  return { attachment: { path, url, sessionId, notebookId: `nb-${sessionId}`, runtimeId: `rt-${sessionId}` }, canonicalPath: path, connection: "connected", notebook: state, current: true, touchedAt: 1, engaged: true };
 }
 
 function setup(mode: "subscribed" | "all" | "off" = "subscribed", options: {
@@ -103,7 +104,7 @@ function setup(mode: "subscribed" | "all" | "off" = "subscribed", options: {
       const child = new Child();
       if (args.includes("--help")) {
         probes.push(child);
-        if (!options.holdHelp) queueMicrotask(() => { child.stdout.write(options.help ?? "--url --session --code-file --stream\n"); child.finish(); });
+        if (!options.holdHelp) queueMicrotask(() => { child.stdout.write(options.help ?? "--url --notebook --code-file --stream\n"); child.finish(); });
       } else {
         children.push(child);
         if (options.inline) child.stdin.once("finish", () => { child.stdout.write("inline result\n"); child.finish(); });
@@ -168,31 +169,13 @@ test("factory registers three Type.Object native tools but initializes no host u
   expect(x.observers).toEqual([]);
 });
 
-test("marimo 0.25.2: the CLI gets the stable pair session id, while the socket id stays the target's identity", async () => {
+test("the CLI selects the notebook by its host id, while the host consumer id stays the target's identity", async () => {
   const x = setup(); x.start(); x.register();
-  x.followed[0]!.attachment.pairSessionId = "sess-stable";
-  await x.tool("marimo_execute", { code: "print(1)", yield_ms: 0 });
-  expect(x.spawns.at(-1)?.args).toEqual(["pair", "execute", "--url", "http://localhost:2799", "--session", "sess-stable", "--code-file", "-", "--stream"]);
-  expect(x.acquireTarget).toHaveBeenCalledWith(x.followed[0]);
-  expect(x.followed[0]!.attachment.sessionId).toBe("kernel");
-  x.children[0]!.finish();
-});
-
-test("marimo 0.26: a notebook with a host id is selected with --notebook when the CLI has it", async () => {
-  const x = setup("subscribed", { help: "--url --notebook ID --session ID --code-file --stream\n" }); x.start(); x.register();
-  x.followed[0]!.attachment.pairSessionId = "sess-stable";
   x.followed[0]!.attachment.notebookId = "nb-1";
   await x.tool("marimo_execute", { code: "print(1)", yield_ms: 0 });
   expect(x.spawns.at(-1)?.args).toEqual(["pair", "execute", "--url", "http://localhost:2799", "--notebook", "nb-1", "--code-file", "-", "--stream"]);
-  x.children[0]!.finish();
-});
-
-test("a CLI without --notebook keeps --session even when the notebook has a host id", async () => {
-  const x = setup(); x.start(); x.register();
-  x.followed[0]!.attachment.pairSessionId = "sess-stable";
-  x.followed[0]!.attachment.notebookId = "nb-1";
-  await x.tool("marimo_execute", { code: "print(1)", yield_ms: 0 });
-  expect(x.spawns.at(-1)?.args).toEqual(["pair", "execute", "--url", "http://localhost:2799", "--session", "sess-stable", "--code-file", "-", "--stream"]);
+  expect(x.acquireTarget).toHaveBeenCalledWith(x.followed[0]);
+  expect(x.followed[0]!.attachment.sessionId).toBe("kernel");
   x.children[0]!.finish();
 });
 
@@ -207,7 +190,7 @@ test("delayed official execution survives unrelated turns and sends exactly one 
   expect(registration.data.id).toBe(r.id);
   expect(x.engage).toHaveBeenCalledOnce();
   expect(x.command).toHaveBeenCalledWith(x.followed[0], normalizeExecutionConfig(x.config), "/w");
-  expect(x.spawns.at(-1)?.args).toEqual(["pair", "execute", "--url", "http://localhost:2799", "--session", "kernel", "--code-file", "-", "--stream"]);
+  expect(x.spawns.at(-1)?.args).toEqual(["pair", "execute", "--url", "http://localhost:2799", "--notebook", "nb-kernel", "--code-file", "-", "--stream"]);
   expect(x.spawns.at(-1)?.options).toMatchObject({ cwd: "/project", shell: false });
   expect(x.children[0]?.code).toBe("SECRET_SOURCE()");
   expect(JSON.stringify(snapshots(x))).not.toContain("SECRET_SOURCE");
@@ -506,27 +489,29 @@ test("all mode restarts observation after grace expiry on an unchanged target wi
   vi.useFakeTimers();
   try {
     const f = notebook();
-    const stable = "sess-policy";
     let available = true;
-    const streams: Array<{ send(op: string, data?: object): void; end(): void }> = [];
+    const streams: Array<{ send(op: string, data?: object): void; ready(): void; end(): void }> = [];
     const io: Io = {
-      registryEntries: async () => [],
-      getJson: async () => available ? { [f.attachment.sessionId]: { path: f.attachment.path, session_id: stable } } : undefined,
       realpath: async path => path,
       sleep: nodeIo().sleep,
       stream: (_url, _headers, emit) => {
         const result = Promise.withResolvers<StreamEnd>();
         const end = () => result.resolve({ ok: true });
-        streams.push({ send: (op, data = {}) => emit(`data: ${JSON.stringify({ op, data })}\n\n`), end });
+        streams.push({
+          send: (op, data = {}) => emit(marimo(op, data)),
+          ready: () => emit(snapshot({ notebookId: f.attachment.notebookId, runtimeId: f.attachment.runtimeId, cells: [{ id: "fit" }] })),
+          end,
+        });
         return { done: result.promise, cancel: end };
       },
     };
-    const x = setup("all", { observerFactory: settings => new ExecutionWaveObserver({ ...settings, io, token: "", graceMs: 25, retryMs: 5 }) });
+    const findHost = async () => available ? hostRecord(f.attachment.url) : undefined;
+    const x = setup("all", { observerFactory: settings => new ExecutionWaveObserver({ ...settings, io, findHost, graceMs: 25, retryMs: 5 }) });
     x.followed[0] = f;
     x.start();
     await vi.advanceTimersByTimeAsync(0);
     expect(streams).toHaveLength(1);
-    streams[0]!.send("kernel-ready", { stable_session_id: stable });
+    streams[0]!.ready();
     const running = { cell_id: "fit", status: "running", timestamp: 1 };
     streams[0]!.send("cell-op", running);
     const [first] = x.manager.compactionRecords();
@@ -543,7 +528,7 @@ test("all mode restarts observation after grace expiry on an unchanged target wi
     await vi.advanceTimersByTimeAsync(0);
     expect(streams).toHaveLength(2);
     const recovered = streams[1]!;
-    recovered.send("kernel-ready", { stable_session_id: stable });
+    recovered.ready();
     recovered.send("cell-op", running); // Replay of the last busy event cannot revive its record.
     recovered.send("completed-run", { run_id: "historical" });
     await vi.advanceTimersByTimeAsync(0);
@@ -568,24 +553,24 @@ test("all mode restarts observation after grace expiry on an unchanged target wi
 });
 
 test.each([
-  ["watch", "sess-a"], ["watch", undefined], ["execute", "sess-a"], ["execute", undefined],
-] as const)("watch does not reuse an active %s handle for stable identity %s on a known replacement", async (kind, pairSessionId) => {
+  ["watch", "rt-a"], ["execute", "rt-a"],
+] as const)("watch does not reuse an active %s handle for runtime %s on a known replacement", async (kind, runtimeId) => {
   const x = setup();
   const f = x.followed[0]!;
-  f.attachment.pairSessionId = pairSessionId;
+  f.attachment.runtimeId = runtimeId;
   Object.assign(f.attachment, { token: "fixture-secret" });
   x.start();
   if (kind === "watch") f.notebook.cells.set("fit", { id: "fit", status: "running" } as any);
   const original = record(await (kind === "watch" ? x.manager.watch() : x.manager.execute({ code: "fit()", yield_ms: 0 })));
-  expect(original.target.pairSessionId).toBe(pairSessionId);
+  expect(original.target.runtimeId).toBe(runtimeId);
   expect(record(await x.manager.watch()).id).toBe(original.id);
   x.manager.unsubscribe(original.id);
 
-  x.followed[0] = { ...f, attachment: { ...f.attachment, pairSessionId: "sess-b" } };
+  x.followed[0] = { ...f, attachment: { ...f.attachment, runtimeId: "rt-b" } };
   x.manager.update(x.followed);
   f.notebook.cells.set("fit", { id: "fit", status: "running" } as any);
   const replacement = record(await x.manager.watch());
-  expect(replacement).toMatchObject({ kind: "watch", target: { sessionId: f.attachment.sessionId, pairSessionId: "sess-b" }, notification: "explicit" });
+  expect(replacement).toMatchObject({ kind: "watch", target: { sessionId: f.attachment.sessionId, runtimeId: "rt-b" }, notification: "explicit" });
   expect(replacement.id).not.toBe(original.id);
   expect(replacement.owner.anchorId).not.toBe(original.owner.anchorId);
   expect(record(x.manager.status(original.id)).notification).toBe("none");
@@ -668,7 +653,7 @@ test("rechecks captured session after acquisition and immediately before CLI spa
   const executing = x.manager.execute({ code: "x", yield_ms: 1000 });
   await until(() => x.probes.length === 1);
   x.followed[0]!.attachment.sessionId = "replacement";
-  x.probes[0]!.stdout.write("--url --session --code-file --stream\n"); x.probes[0]!.finish();
+  x.probes[0]!.stdout.write("--url --notebook --code-file --stream\n"); x.probes[0]!.finish();
   const result = record(await executing);
   expect(result.state).toBe("failed");
   expect(result.summary).toContain("Nothing was submitted");
@@ -678,14 +663,12 @@ test("rechecks captured session after acquisition and immediately before CLI spa
 });
 
 test.each([
-  ["replacement", "stable-a", "stable-b"],
-  ["downgrade", "stable-a", undefined],
-  ["upgrade", undefined, "stable-b"],
-])("rejects a stable identity %s during acquisition without retrying", async (_change, before, after) => {
+  ["replacement", "rt-a", "rt-b"],
+])("rejects a runtime %s during acquisition without retrying", async (_change, before, after) => {
   for (const changed of ["followed", "acquired"] as const) {
     const x = setup();
-    x.followed[0]!.attachment.pairSessionId = before;
-    let release!: (target: { url: string; sessionId: string; pairSessionId?: string }) => void;
+    x.followed[0]!.attachment.runtimeId = before;
+    let release!: (target: { url: string; sessionId: string; notebookId: string; runtimeId: string }) => void;
     x.acquireTarget.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
     x.start();
     const executing = x.manager.execute({ code: "must_not_run" });
@@ -693,10 +676,10 @@ test.each([
     const captured = { ...f.attachment };
     if (changed === "followed") {
       // The live watcher creates a new attachment, reusing the now-ready document.
-      x.followed[0] = { ...f, attachment: { ...captured, pairSessionId: after } };
+      x.followed[0] = { ...f, attachment: { ...captured, runtimeId: after } };
       expect(x.manager.resolveNotebook({})).toBe(f); // Debounced view still shows the old identity.
     }
-    release(changed === "acquired" ? { ...captured, pairSessionId: after } : captured);
+    release(changed === "acquired" ? { ...captured, runtimeId: after } : captured);
     await expect(executing).rejects.toThrow("nothing was submitted");
     expect(x.acquireTarget).toHaveBeenCalledOnce();
     expect(x.spawns).toEqual([]);
@@ -718,21 +701,19 @@ test.each([
 });
 
 test.each([
-  ["replacement", "stable-a", "stable-b"],
-  ["downgrade", "stable-a", undefined],
-  ["upgrade", undefined, "stable-b"],
-])("rejects a stable identity %s during the CLI probe without retrying", async (_change, before, after) => {
+  ["replacement", "rt-a", "rt-b"],
+])("rejects a runtime %s during the CLI probe without retrying", async (_change, before, after) => {
   const x = setup("subscribed", { holdHelp: true });
-  x.followed[0]!.attachment.pairSessionId = before;
+  x.followed[0]!.attachment.runtimeId = before;
   x.start();
   const executing = x.manager.execute({ code: "must_not_run", yield_ms: 1000 });
   await until(() => x.probes.length === 1);
   const f = x.followed[0]!;
-  x.followed[0] = { ...f, attachment: { ...f.attachment, pairSessionId: after } };
+  x.followed[0] = { ...f, attachment: { ...f.attachment, runtimeId: after } };
   expect(x.manager.resolveNotebook({})).toBe(f);
   expect(x.followed[0]!.notebook).toBe(f.notebook);
   expect(f.notebook.ready).toBe(true);
-  x.probes[0]!.stdout.write("--url --session --code-file --stream\n"); x.probes[0]!.finish();
+  x.probes[0]!.stdout.write("--url --notebook --code-file --stream\n"); x.probes[0]!.finish();
   const result = record(await executing);
   expect(result.state).toBe("failed");
   expect(result.summary).toContain("Nothing was submitted");
@@ -741,12 +722,12 @@ test.each([
   expect(x.probes).toHaveLength(1);
 });
 
-test("native busy exclusion still covers a replacement stable identity", async () => {
+test("native busy exclusion still covers a replacement runtime", async () => {
   const x = setup();
-  x.followed[0]!.attachment.pairSessionId = "stable-a";
+  x.followed[0]!.attachment.runtimeId = "rt-a";
   x.start();
   await x.manager.execute({ code: "first", yield_ms: 0 });
-  x.followed[0]!.attachment.pairSessionId = "stable-b";
+  x.followed[0]!.attachment.runtimeId = "rt-b";
   await expect(x.manager.execute({ code: "second" })).rejects.toThrow("Kernel is busy");
   expect(x.acquireTarget).toHaveBeenCalledOnce();
   expect(x.children).toHaveLength(1);
@@ -784,7 +765,6 @@ test("active-branch descendants retain ownership; abandoned branches and forks c
 test("inactive completion remains pending; shutdown/rebind reuses the live host without submission", async () => {
   const x = setup(); x.start();
   const r = record(await x.manager.execute({ code: "long", yield_ms: 0 }));
-  expect(x.host.needsKernel("http://localhost:2799", "/w/fit.py")).toBe(true);
   x.manager.shutdown();
   expect(x.children[0]!.kill).not.toHaveBeenCalled();
   x.children[0]!.finish(); await tick();

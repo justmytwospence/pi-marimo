@@ -3,13 +3,14 @@
 // even while another session (or the user) works in a different one.
 //
 // marimo-pair runs `execute-code.sh --url URL [--file PATH | --session ID]` or
-// `marimo pair execute --url URL [--file FILE] [--session ID]`. A tool call may
+// `marimo pair execute --url URL [--file FILE] [--session ID] [--notebook ID]`. A tool call may
 // hold several (one bash command, a codemode script), in any quoting.
 
 export interface PairTarget {
   url?: string;
   file?: string;
   session?: string;
+  notebook?: string;
   /** A flag's value is a shell variable or substitution, so the target is only partly known. */
   unresolved?: boolean;
 }
@@ -36,10 +37,12 @@ export function pairTargets(raw: string): PairTarget[] {
     const url = flag(segment, "url");
     const file = flag(segment, "file");
     const session = flag(segment, "session");
+    const notebook = flag(segment, "notebook");
     if (url && url !== "$") target.url = url;
     if (file && file !== "$") target.file = file;
     if (session && session !== "$") target.session = session;
-    if (url === "$" || file === "$" || session === "$") target.unresolved = true;
+    if (notebook && notebook !== "$") target.notebook = notebook;
+    if (url === "$" || file === "$" || session === "$" || notebook === "$") target.unresolved = true;
     return target;
   });
 }
@@ -110,12 +113,12 @@ export function pairDispatchTargets(command: string): PairTarget[] {
       const arg = argv[i]!;
       if (arg === "--") break;
       if (arg === "--code" || arg === "-c" || arg === "--code-file") { i++; continue; }
-      const match = /^--(url|file|session)(?:=(.*))?$/u.exec(arg);
+      const match = /^--(url|file|session|notebook)(?:=(.*))?$/u.exec(arg);
       if (!match) continue;
       const value = match[2] ?? argv[++i];
       if (value === undefined) continue;
       if (/[$`]/u.test(value)) target.unresolved = true;
-      else target[match[1] as "url" | "file" | "session"] = value;
+      else target[match[1] as "url" | "file" | "session" | "notebook"] = value;
     }
     targets.push(target);
   }

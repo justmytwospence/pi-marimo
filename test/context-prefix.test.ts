@@ -17,14 +17,22 @@ import {
 import { expect, test, vi } from "vitest";
 import piMarimo from "../src/index.js";
 import { ExecutionHost } from "../src/core/execution.js";
-import type { Cancellable, Io, StreamEnd } from "../src/core/io.js";
+import type { Io } from "../src/core/io.js";
 import { STATE_TAG } from "../src/core/render.js";
+import { FakeMarimo } from "./fake-host.js";
+import { marimo } from "./host-frames.js";
 
 const boundary = vi.hoisted(() => ({
   io: undefined as Io | undefined,
   host: undefined as ExecutionHost | undefined,
+  hosts: (async () => []) as () => Promise<unknown[]>,
 }));
 vi.mock("../src/core/node-io.js", () => ({ nodeIo: () => boundary.io! }));
+vi.mock("../src/core/hosts.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../src/core/hosts.js")>(),
+  readHostRecords: () => boundary.hosts(),
+  findHost: async (url: string) => (await boundary.hosts() as Array<{ url: string }>).find(h => h.url.startsWith(url)),
+}));
 vi.mock("../src/core/execution.js", async importOriginal => ({
   ...await importOriginal<typeof import("../src/core/execution.js")>(),
   ownExecutions: () => boundary.host!,
@@ -37,50 +45,35 @@ const TAIL = "b".repeat(4_100) + "\nEnd of calibration\n";
 const STDOUT = HEAD + SAMPLE + TAIL;
 
 function notebookServer(primary: string, secondary: string) {
-  const feeds = new Map<string, (text: string) => void>();
-  let sessions = { "analysis-kernel": { path: primary } } as Record<string, { path: string }>;
-  const event = (op: string, data: object) => `data: ${JSON.stringify({ op, data })}\n\n`;
-  const io: Io = {
-    registryEntries: async () => [{ port: PORT, host: "127.0.0.1" }],
-    getJson: async url => url.endsWith("/api/sessions") ? sessions : undefined,
-    realpath: async path => path,
-    stream(url, _headers, feed): Cancellable<StreamEnd> {
-      const file = new URL(url).searchParams.get("file")!;
-      feeds.set(file, feed);
-      const ids = Array.from({ length: 30 }, (_, i) => `cell_${i}`);
-      const codes = ids.map((id, i) => `${file === primary ? "analysis" : "validation"}_${id} = ${i}`);
-      feed(event("kernel-ready", { cell_ids: ids, codes }));
-      let finish!: (end: StreamEnd) => void;
-      const done = new Promise<StreamEnd>(resolve => { finish = resolve; });
-      return { done, cancel: () => { feeds.delete(file); finish({ ok: true }); } };
-    },
-    sleep(ms) {
+  const url = `http://127.0.0.1:${PORT}`;
+  const ids = Array.from({ length: 30 }, (_, i) => `cell_${i}`);
+  const notebook = (id: string, path: string) => ({
+    id, path, runtime: `rt-${id}`,
+    cells: ids.map((cell, i) => ({ id: cell, code: `${path === primary ? "analysis" : "validation"}_${cell} = ${i}` })),
+  });
+  const fake = new FakeMarimo({ root: "/" }, { [url]: [notebook("nb-analysis", primary)] });
+  return {
+    fake,
+    io: fake.io({ sleep: ms => {
       let cancel!: () => void;
       const done = new Promise<void>(resolve => {
         const timer = setTimeout(resolve, Math.min(ms, 25));
         cancel = () => { clearTimeout(timer); resolve(); };
       });
       return { done, cancel };
-    },
-  };
-  return {
-    io,
+    } }),
     edit() {
-      const feed = feeds.get(primary);
-      if (!feed) throw new Error("The analysis notebook is not followed");
-      feed(event("notebook-document-transaction", {
+      fake.feed("nb-analysis", marimo("notebook-document-transaction", {
         transaction: { source: "frontend", changes: [{ type: "set-code", cellId: "cell_15", code: "analysis_cell_15 = 42" }] },
       }));
     },
     markStale() {
-      const feed = feeds.get(primary);
-      if (!feed) throw new Error("The analysis notebook is not followed");
-      feed(event("cell-op", { cell_id: "cell_15", stale_inputs: true }));
+      fake.feed("nb-analysis", marimo("cell-op", { cell_id: "cell_15", stale_inputs: true }));
     },
     async switchTarget() {
-      sessions = { "validation-kernel": { path: secondary } };
-      // A prompt sees the watcher's last observed state, not an unobserved server change.
-      await vi.waitFor(() => expect(feeds.has(secondary)).toBe(true));
+      // marimo tells the catalog stream at once; a prompt sees the watcher's last observed state.
+      fake.replaceNotebooks(url, [notebook("nb-validation", secondary)]);
+      await vi.waitFor(() => expect(fake.streamOf("nb-validation")).toBeDefined());
     },
   };
 }
@@ -97,7 +90,7 @@ function executionHost() {
         child.emit("close", 0, null);
       };
       if (args?.includes("--help")) {
-        queueMicrotask(() => finish("--url --session --code-file --stream\n"));
+        queueMicrotask(() => finish("--url --notebook --code-file --stream\n"));
       } else {
         let code = "";
         child.stdin.setEncoding("utf8").on("data", chunk => { code += chunk; });
@@ -148,6 +141,7 @@ async function withContextSession(
   const server = notebookServer(primary, secondary);
   const { host, submissions } = executionHost();
   boundary.io = server.io;
+  boundary.hosts = server.fake.hosts;
   boundary.host = host;
   vi.stubEnv("PI_CODING_AGENT_DIR", cwd);
   vi.stubEnv("XDG_CONFIG_HOME", cwd);
@@ -185,6 +179,7 @@ async function withContextSession(
   } finally {
     host.dispose();
     boundary.io = boundary.host = undefined;
+    boundary.hosts = async () => [];
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     rmSync(cwd, { recursive: true, force: true });
@@ -224,7 +219,7 @@ test.each([
 
     const baseline = stateTexts(await prompt("Inspect the analysis notebook."));
     expect(baseline).toHaveLength(1);
-    expect(baseline[0]).toContain("analysis-kernel");
+    expect(baseline[0]).toContain("host-nb-analysis");
     expect(baseline[0]).toContain("analysis_cell_15 = 15");
     expect(stateTexts(await prompt("Keep that notebook in view."))).toEqual(baseline);
 
@@ -241,7 +236,7 @@ test.each([
     expect(changed[1]).toContain("+   cell_15: analysis_cell_15 = 42");
     expect(changed[1]).not.toContain("analysis_cell_16 = 16");
     expect(stateTexts(previewRequest)).toEqual(changed);
-    expect(submissions).toEqual([{ args: ["pair", "execute", "--url", `http://127.0.0.1:${PORT}`, "--session", "analysis-kernel", "--code-file", "-", "--stream"], code }]);
+    expect(submissions).toEqual([{ args: ["pair", "execute", "--url", `http://127.0.0.1:${PORT}`, "--notebook", "nb-analysis", "--code-file", "-", "--stream"], code }]);
 
     const previewResult = toolResult(previewRequest, "marimo_execute");
     expect(previewResult?.isError).toBe(false);
@@ -274,7 +269,7 @@ test.each([
     const switched = stateTexts(await prompt("Continue with the validation notebook instead."));
     expect(switched).toHaveLength(4);
     expect(switched[3]).toContain(`<${STATE_TAG} notebooks="1">`);
-    expect(switched[3]).toContain("validation-kernel");
+    expect(switched[3]).toContain("host-nb-validation");
     expect(switched[3]).toContain("validation_cell_15 = 15");
     expect(stateTexts(await prompt("Keep validating."))).toEqual(switched);
     expect(submissions).toHaveLength(1);
@@ -381,7 +376,7 @@ test.each([
     expect(facts).toMatchObject({ customType: COMPACTION_FACTS, display: false });
     const factText = contentText(facts.content);
     expect(factText).toContain("Notebook facts observed by pi-marimo (not verified scientific results)");
-    expect(factText).toContain("analysis-kernel");
+    expect(factText).toContain("host-nb-analysis");
     expect(factText).toContain("cell_15: analysis_cell_15 = 15 -- stale");
     expect(factText).toContain(`Execution ${execution.id}: succeeded · ${primary}`);
     expect(factText).not.toContain(sibling.id);

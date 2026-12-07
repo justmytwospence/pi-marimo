@@ -9,7 +9,6 @@ import { NotebookState } from "../src/core/notebook.js";
 import { CellConsole, consoleSeverity } from "../src/core/console.js";
 import { htmlToText, summarizeOutput } from "../src/core/output.js";
 import { snapshot } from "../src/core/render.js";
-import { runCells } from "../src/core/kernel.js";
 import { mermaidRows, outputRows } from "../src/ui/outputs.js";
 import { detailRows } from "../src/ui/detail.js";
 import { diagnosticPanelRows } from "../src/ui/diagnostics.js";
@@ -459,32 +458,6 @@ describe("core progress and timing state", () => {
     expect(console.snapshot()[0]?.severity).toBe("error");
     expect(summarizeOutput({ mimetype: "application/vnd.marimo+traceback", data: "<pre>failure</pre>" })).toMatchObject({ severity: "error", text: "failure" });
     console.dispose();
-  });
-});
-
-describe("running cells", () => {
-  test("POSTs cellIds and codes with the session and server token headers", async () => {
-    const calls: Array<{ url: string; init?: { method?: string; headers?: Record<string, string>; body?: string } }> = [];
-    let token = "old";
-    const fetchImpl = async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
-      calls.push({ url, ...(init ? { init } : {}) });
-      if (init?.method !== "POST") return { ok: true, status: 200, text: async () => `<html data-token="${token}">` };
-      return init.headers?.["Marimo-Server-Token"] === "new" ? { ok: true, status: 200, text: async () => "" } : { ok: false, status: 401, text: async () => "" };
-    };
-    // The page is fetched once, with the stale token; after a 401 it is fetched again.
-    const pending = runCells({ url: "http://h:1", sessionId: "sess" }, [{ id: "a", code: "x = 1" }, { id: "b", code: "y = x" }], undefined, fetchImpl as never);
-    token = "new";
-    await pending.catch(() => undefined);
-    const posts = calls.filter((c) => c.init?.method === "POST");
-    expect(posts.length).toBeGreaterThanOrEqual(1);
-    expect(posts[0]!.url).toBe("http://h:1/api/kernel/run");
-    expect(JSON.parse(posts[0]!.init!.body!)).toEqual({ cellIds: ["a", "b"], codes: ["x = 1", "y = x"] });
-    expect(posts[0]!.init!.headers).toMatchObject({ "Marimo-Session-Id": "sess", "Content-Type": "application/json" });
-  });
-
-  test("a rejected run throws with marimo's status", async () => {
-    const fetchImpl = async (_url: string, init?: { method?: string }) => init?.method === "POST" ? { ok: false, status: 500, text: async () => "" } : { ok: true, status: 200, text: async () => '<html data-token="t5">' };
-    await expect(runCells({ url: "http://h:2", sessionId: "s" }, [{ id: "a", code: "" }], undefined, fetchImpl as never)).rejects.toThrow("marimo answered 500");
   });
 });
 

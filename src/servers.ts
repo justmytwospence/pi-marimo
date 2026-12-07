@@ -1,8 +1,9 @@
 // Notebook servers Pi starts itself (`/marimo edit`, `/marimo new`), so no browser is needed even to
 // begin: `marimo edit <file> --headless --no-token` on a free port. They belong to the Pi process,
 // not to a session, so a /reload or a session switch keeps them; they stop when Pi exits, or with
-// `/marimo stop` (or `S` twice in the notebook view). `--no-token` makes them register in marimo's
-// server registry, where the watcher finds them like any other.
+// `/marimo stop` (or `S` twice in the notebook view). They run without a token so the widget and table
+// endpoints, which want the editor's token, need none; the watcher finds them through their host record
+// like any other server.
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { open, readdir } from "node:fs/promises";

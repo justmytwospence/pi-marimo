@@ -9,11 +9,13 @@ export { snapshotNotebookKey, STATE_TAG } from "./context.ts";
 
 export interface Attachment {
   url: string;
+  /** marimo's host consumer id for the notebook (`host-<notebook id>`), which the widget and table endpoints accept. */
   sessionId: string;
   path: string;
-  notebookId?: string;
-  /** The session id `marimo pair execute --session` takes, when marimo reports one apart from `sessionId`. */
-  pairSessionId?: string;
+  /** The notebook's id in the host API. */
+  notebookId: string;
+  /** The kernel's id; a restart changes it. */
+  runtimeId: string;
 }
 
 export function elapsed(ms: number): string {

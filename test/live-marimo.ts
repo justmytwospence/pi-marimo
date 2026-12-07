@@ -3,14 +3,14 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { onTestFinished } from "vitest";
-import { HeadlessSessions } from "../src/core/headless.js";
+import { type HostCatalog, HostCatalogs } from "../src/core/catalog.js";
 import { hostForServer, readHostRecords } from "../src/core/hosts.js";
-import { hostsDir, nodeIo, registryDir } from "../src/core/node-io.js";
-import { listSessions, serverUrls } from "../src/core/registry.js";
-import { SessionDecoder, SseParser } from "../src/core/sse.js";
+import { startRuntime } from "../src/core/kernel.js";
+import { hostsDir, nodeIo } from "../src/core/node-io.js";
+import { SessionDecoder } from "../src/core/sse.js";
 import { sameServer } from "../src/core/touch.js";
 import { MarimoWatcher } from "../src/core/watcher.js";
 import { freePort } from "../src/servers.js";
@@ -21,19 +21,15 @@ const marimoCommand = () => process.env.PI_MARIMO_LIVE_MARIMO?.split(" ").filter
 const STDERR_LIMIT = 4096;
 const STOP_MS = 2000;
 
-/** Normalize the two WebSocket framings to the same kernel messages as the SSE watcher. */
+/** A browser WebSocket frame as the kernel message it carries. */
 export function decodeBrowserFrame(data: unknown, decoder: SessionDecoder): Array<{ op: string; data: unknown }> {
   if (typeof data !== "string") throw new Error("expected a JSON text frame");
   const frame: unknown = JSON.parse(data);
-  if (frame && typeof frame === "object" && "data" in frame) {
-    if ("op" in frame && typeof frame.op === "string") return [{ op: frame.op, data: frame.data }];
-    if ("event" in frame && typeof frame.event === "string") {
-      const messages = decoder.decode({ event: frame.event, data: JSON.stringify(frame.data) });
-      // Public host events (including cell/document snapshots) need not emit kernel messages.
-      if (frame.event !== "marimo" || messages.length) return messages;
-    }
+  if (frame && typeof frame === "object" && "event" in frame && typeof frame.event === "string" && "data" in frame) {
+    // Host events (cells, documents, executions) need not emit kernel messages until the snapshot ends.
+    return decoder.decode({ event: frame.event, data: JSON.stringify(frame.data) });
   }
-  throw new Error("expected a legacy {op, data} or host {event, data} frame");
+  throw new Error("expected a host {event, data} frame");
 }
 
 async function bounded<T>(work: Promise<T>, ms: number, timeout: () => Error): Promise<T> {
@@ -82,12 +78,11 @@ function launch(command: readonly string[], args: string[], cwd: string, env: No
 /** One test's files, private discovery state, connections and child process groups. */
 class LiveMarimo {
   readonly dir: string;
-  private readonly env: NodeJS.ProcessEnv;
+  readonly env: NodeJS.ProcessEnv;
   private readonly abort = new AbortController();
   readonly signal = this.abort.signal;
   readonly io: ReturnType<typeof nodeIo>;
   private readonly children = new Set<ReturnType<typeof launch>>();
-  private readonly headless = new HeadlessSessions();
   private readonly closeBrowsers: Array<() => Promise<void>> = [];
   private watcher?: MarimoWatcher;
   private server?: ReturnType<typeof launch>;
@@ -103,7 +98,7 @@ class LiveMarimo {
       XDG_CONFIG_HOME: join(this.dir, "config"), XDG_CACHE_HOME: join(this.dir, "cache"),
     };
     delete this.env.MARIMO_TOKEN;
-    this.io = nodeIo({ registryDir: registryDir(this.env), fetch: (input, init) => fetch(input, {
+    this.io = nodeIo({ fetch: (input, init) => fetch(input, {
       ...init, signal: init?.signal ? AbortSignal.any([this.signal, init.signal]) : this.signal,
     }) });
   }
@@ -124,8 +119,8 @@ class LiveMarimo {
     this.url = `http://127.0.0.1:${port}`;
     this.deadline = Date.now() + timeoutMs;
     this.server = this.launch(["edit", path, "--host", "127.0.0.1", "--port", String(port), "--headless", "--no-token", "--skip-update-check"]);
-    await this.ready("HTTP and server registry", async (signal) => {
-      if (!(await serverUrls(this.io)).some((url) => sameServer(url, this.url))) return false;
+    await this.ready("HTTP and host record", async (signal) => {
+      if (!(await this.findHost(this.url))) return false;
       try {
         const res = await fetch(`${this.url}/health`, { signal: AbortSignal.any([signal, AbortSignal.timeout(1000)]) });
         await res.body?.cancel();
@@ -160,28 +155,49 @@ class LiveMarimo {
     } finally { waiting.abort(); }
   }
 
-  sessions() {
-    return listSessions(this.io, this.url);
+  /** The server's notebooks as its catalog lists them now, with the absolute paths of those with a file. */
+  async catalog(): Promise<Array<{ notebookId: string; path?: string; runtimeId?: string; status?: string }>> {
+    const catalogs = new HostCatalogs(this.io, () => readHostRecords(hostsDir(this.env)), () => {});
+    try {
+      await catalogs.sync();
+      return catalogs.list().filter((c: HostCatalog) => sameServer(c.url, this.url)).flatMap((c) => c.notebooks.map((n) => ({
+        notebookId: n.notebookId, ...(n.path ? { path: n.path } : {}), ...(n.runtime ? { runtimeId: n.runtime.id, status: n.runtime.status } : {}),
+      })));
+    } finally { catalogs.dispose(); }
   }
 
-  private async registered(file: string, sessionId: string, requireNotebookId = false): Promise<void> {
-    await this.ready(`file/session registration (${file}, ${sessionId}${requireNotebookId ? ", host notebook id" : ""})`, async () => {
-      const sessions = await this.sessions();
-      const session = sessions.find((entry) => entry.sessionId === sessionId);
-      return session !== undefined && (!requireNotebookId || !!session.notebookId) &&
-        await this.io.realpath(resolve(this.dir, session.path)) === file;
+  /** The notebooks that have a ready kernel. */
+  async kernels() {
+    return (await this.catalog()).filter((n) => n.status === "ready");
+  }
+
+  /** The id of the notebook that serves `file`, once the catalog lists it. */
+  async notebookId(file: string): Promise<string> {
+    const real = await this.io.realpath(file);
+    return this.ready(`catalog entry for ${file}`, async () => {
+      for (const n of await this.catalog()) if (n.path && await this.io.realpath(n.path) === real) return n.notebookId;
+      return false;
     });
   }
 
-  async attach(file: string, options: { requireNotebookId?: boolean } = {}): Promise<string> {
-    const waitMs = Math.min(15_000, Math.max(1, this.deadline - Date.now()));
-    const id = await this.ready(`headless kernel (${file})`, () => this.headless.attach(this.url, file, undefined, waitMs)
-      .catch((error: unknown) => { throw this.server!.diagnostic(`live marimo headless attach failed: ${String(error)}`); }));
-    await this.registered(file, id, options.requireNotebookId);
-    return id;
+  /** The id of the notebook's ready kernel, once there is one. */
+  private async kernelOf(file: string): Promise<{ notebookId: string; runtimeId: string }> {
+    const real = await this.io.realpath(file);
+    return this.ready(`ready kernel (${file})`, async () => {
+      for (const n of await this.catalog()) if (n.status === "ready" && n.path && n.runtimeId && await this.io.realpath(n.path) === real) return { notebookId: n.notebookId, runtimeId: n.runtimeId };
+      return false;
+    });
   }
 
-  async openBrowser(file: string, sessionId: string, ownerSessionId = sessionId) {
+  /** Starts the notebook's kernel without a browser, as Pi does, and returns its host id and runtime id. */
+  async attach(file: string): Promise<{ notebookId: string; runtimeId: string }> {
+    const notebookId = await this.notebookId(file);
+    await startRuntime({ url: this.url, notebookId }, undefined, this.findHost)
+      .catch((error: unknown) => { throw this.server!.diagnostic(`live marimo runtime start failed: ${String(error)}`); });
+    return this.kernelOf(file);
+  }
+
+  async openBrowser(file: string, sessionId: string) {
     this.signal.throwIfAborted();
     // The default browser transport is a normal /ws connection, not a kiosk request. Using
     // a distinct id when joining a live editor avoids a same-id reconnect/takeover.
@@ -211,7 +227,7 @@ class LiveMarimo {
       if (problem) throw this.server!.diagnostic(`live marimo browser WebSocket for ${file}: ${problem}`);
       return messages.some(({ op }) => op === "kernel-ready");
     });
-    await this.registered(file, ownerSessionId);
+    await this.kernelOf(file);
     return {
       messages,
       get connected() { return socket.readyState === WebSocket.OPEN && !problem; },
@@ -219,58 +235,28 @@ class LiveMarimo {
     };
   }
 
-  /** HTTP-only transport for tests of the fixture against the fake server. */
-  async openBrowserSse(file: string, sessionId: string): Promise<void> {
-    this.signal.throwIfAborted();
-    const query = new URLSearchParams({ session_id: sessionId, file });
-    const parser = new SseParser();
-    const decoder = new SessionDecoder();
-    let kernelReady = false;
-    const stream = this.io.stream(`${this.url}/sse?${query}`, { Accept: "text/event-stream" }, (text) => {
-      for (const event of parser.push(text)) for (const message of decoder.decode(event)) {
-        if (message.op === "kernel-ready") kernelReady = true;
-      }
-    });
-    this.closeBrowsers.push(async () => {
-      stream.cancel();
-      await bounded(stream.done, STOP_MS, () => new Error(`fixture browser SSE ${sessionId} did not close`));
-    });
-    let ended = false;
-    void stream.done.then(() => { ended = true; });
-    await this.ready(`browser kernel (${file}, ${sessionId})`, () => {
-      if (ended) throw this.server!.diagnostic(`live marimo browser stream ended for ${file}`);
-      return kernelReady;
-    });
-    await this.registered(file, sessionId);
-  }
-
   watch(onChange: () => void = () => {}): MarimoWatcher {
     this.signal.throwIfAborted();
     if (this.watcher) throw new Error("a live fixture owns only one watcher");
-    this.watcher = new MarimoWatcher({ io: this.io, cwd: this.dir, pollMs: 300, onChange });
+    this.watcher = new MarimoWatcher({ io: this.io, findHosts: () => readHostRecords(hostsDir(this.env)), cwd: this.dir, pollMs: 300, onChange });
     this.watcher.start();
     return this.watcher;
   }
 
-  follow(file: string, sessionId: string) {
+  follow(file: string) {
     const watcher = this.watcher;
     if (!watcher) throw new Error("start the live fixture watcher before following a file");
-    return this.ready(`watcher kernel (${file}, ${sessionId})`, () => watcher.followed().find((f) =>
-      sameServer(f.attachment.url, this.url) && f.attachment.path === file &&
-      f.attachment.sessionId === sessionId && f.connection === "connected" && f.notebook.ready));
+    return this.ready(`watcher kernel (${file})`, () => watcher.followed().find((f) =>
+      sameServer(f.attachment.url, this.url) && f.attachment.path === file && f.connection === "connected" && f.notebook.ready));
   }
 
-  findHost = async (url: string) => hostForServer(await readHostRecords(hostsDir(this.env)), url);
+  findHost = async (url: string) => hostForServer(await readHostRecords(hostsDir(this.env)), `${url.replace(/\/+$/u, "")}`);
 
-  async runPair(sessionId: string, code: string): Promise<void> {
-    // The browser consumer id keys /api/sessions, but the CLI takes the stable id in its value.
-    const session = (await this.sessions()).find((entry) => entry.sessionId === sessionId);
-    const stableId = session?.pairSessionId;
-    if (!stableId) throw this.server!.diagnostic(`live marimo pair execute: no stable session id for ${sessionId}`);
-    // As Pi does: a host-capable marimo (0.26+) is selected by notebook, which a partial catalog cannot refuse.
-    const selector = session.notebookId ? ["--notebook", session.notebookId] : ["--session", stableId];
+  /** Runs Python through the official CLI, which selects the notebook by its host id. */
+  async runPair(file: string, code: string): Promise<void> {
+    const notebookId = await this.notebookId(file);
     // In default JSON mode the CLI puts failure details on stdout, which the fixture discards.
-    const run = this.launch(["pair", "execute", "--url", this.url, ...selector, "--code-file", "-", "--stream"], code);
+    const run = this.launch(["pair", "execute", "--url", this.url, "--notebook", notebookId, "--code-file", "-", "--stream"], code);
     const reason = await bounded(run.exited, 30_000, () => run.diagnostic("live marimo pair execute timed out"));
     await bounded(run.closed, STOP_MS, () => run.diagnostic("live marimo pair execute did not close"));
     if (reason !== "exit 0") throw run.diagnostic(`live marimo pair execute failed: ${reason}`);
@@ -282,7 +268,6 @@ class LiveMarimo {
 
   private async cleanup(): Promise<void> {
     this.abort.abort(new Error("live marimo fixture disposed"));
-    this.headless.closeAll();
     const stopped = await Promise.allSettled([
       this.watcher?.stop(),
       ...this.closeBrowsers.map((close) => close()),

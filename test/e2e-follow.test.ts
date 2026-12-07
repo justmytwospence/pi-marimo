@@ -42,7 +42,7 @@ function nativeTools(fixture: LiveFixture, command: string[], followed: Followed
   const host = new ExecutionHost({
     spawn: (bin, args, options) => spawn(bin, args, { ...options, env }),
     killGroup: (pid, signal) => { process.kill(-pid, signal); },
-    observerFactory: options => new ExecutionWaveObserver({ ...options, io: fixture.io, token: "" }),
+    observerFactory: options => new ExecutionWaveObserver({ ...options, io: fixture.io, findHost: fixture.findHost }),
   });
   const entries: ReturnType<ExecutionContext["sessionManager"]["getBranch"]> = [];
   const leaf = () => entries.at(-1)?.id ?? null;
@@ -90,10 +90,10 @@ test.skipIf(!marimoEnabled())("the notebook view follows native dispatches, not 
   writeFileSync(aFile, NOTEBOOK);
   writeFileSync(bFile, NOTEBOOK);
   await fixture.start(fixture.dir);
-  const aSession = await fixture.attach(aFile);
-  const bSession = await fixture.attach(bFile);
+  await fixture.attach(aFile);
+  await fixture.attach(bFile);
   const watcher = fixture.watch();
-  const [a, b] = await Promise.all([fixture.follow(aFile, aSession), fixture.follow(bFile, bSession)]);
+  const [a, b] = await Promise.all([fixture.follow(aFile), fixture.follow(bFile)]);
   const aKey = notebookKey(a);
   const bKey = notebookKey(b);
   expect(aKey).not.toBe(bKey);

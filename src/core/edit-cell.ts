@@ -4,8 +4,8 @@ import { runScratch, type ScratchEvent, type ScratchResult } from "./kernel.ts";
 import type { NotebookState } from "./notebook.ts";
 
 export interface SaveReceipt { canonicalCode: string; requestId: string }
-export interface EditorSession { url: string; sessionId: string }
-export type ScratchExecute = (target: EditorSession, code: string, token: string | undefined, onEvent: (event: ScratchEvent) => void, signal: AbortSignal) => Promise<ScratchResult>;
+export interface EditorSession { url: string; sessionId: string; notebookId: string }
+export type ScratchExecute = (target: EditorSession, code: string, onEvent: (event: ScratchEvent) => void, signal: AbortSignal) => Promise<ScratchResult>;
 export interface EditCellOptions {
   target: EditorSession;
   notebook: NotebookState;
@@ -13,7 +13,6 @@ export interface EditCellOptions {
   isCurrent: () => boolean;
   /** Read-only refresh after an uncertain outcome. Must never repost the mutation. */
   reconcile: () => void | Promise<void>;
-  token?: string;
   execute?: ScratchExecute;
   timeoutMs?: number;
   onRunError?: (error: Error) => void;
@@ -50,7 +49,7 @@ export class EditCellService {
       this.check();
       if (controller.signal.aborted) throw new Error("Request cancelled; outcome unknown");
       return (this.options.execute ?? runScratch)(
-        { ...this.options.target }, code, this.options.token, event => {
+        { ...this.options.target }, code, event => {
           if (!controller.signal.aborted) onEvent(event, () => clearTimeout(timer));
         }, controller.signal,
       );

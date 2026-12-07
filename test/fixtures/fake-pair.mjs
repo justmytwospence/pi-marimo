@@ -17,7 +17,7 @@ if (args[0] === "--wrapper") {
   const help = ["pair", "execute", "--help"];
   const isHelp = args.length === help.length && args.every((arg, i) => arg === help[i]);
   const isExecute = args.length === 9 && args[0] === "pair" && args[1] === "execute"
-    && args[2] === "--url" && Boolean(args[3]) && args[4] === "--session" && Boolean(args[5])
+    && args[2] === "--url" && Boolean(args[3]) && args[4] === "--notebook" && Boolean(args[5])
     && args[6] === "--code-file" && args[7] === "-" && args[8] === "--stream";
 
   const write = (stream, text) => new Promise((resolve, reject) => {
@@ -25,9 +25,9 @@ if (args[0] === "--wrapper") {
   });
 
   if (isHelp) {
-    await write(process.stdout, "Usage: pair execute --url URL --session SESSION --code-file - --stream\n");
+    await write(process.stdout, "Usage: pair execute --url URL --notebook ID --code-file - --stream\n");
   } else if (!isExecute) {
-    await write(process.stderr, "fake-pair: expected pair execute --help or pair execute --url URL --session SESSION --code-file - --stream\n");
+    await write(process.stderr, "fake-pair: expected pair execute --help or pair execute --url URL --notebook ID --code-file - --stream\n");
     process.exitCode = 2;
   } else {
     const chunks = [];

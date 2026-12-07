@@ -1,6 +1,6 @@
-// Keeps the live state of the notebooks you work in current. It finds them,
-// subscribes to each one's session as a kiosk consumer, follows them across
-// page reloads (which change the session id) and server restarts, and reports
+// Keeps the live state of the notebooks you work in current. It finds them through marimo's host
+// catalogs, subscribes to each one's host event stream, follows them across kernel restarts and
+// server restarts, and reports
 // every change. The followed notebooks are the pinned ones, or in auto mode
 // every one open under the cwd. The current one is the one this session's agent
 // worked in last (through marimo-pair), so two sessions in two notebooks each
@@ -9,9 +9,10 @@
 
 import { type Cancellable, type Io, normalize, within } from "./io.ts";
 import { NotebookState } from "./notebook.ts";
-import { findNotebooks, type NotebookSession, OBSERVER_LOOKUP_UNAVAILABLE, resolveObserverConnection, scanServers, type WaitingNotebook, waitingNotebook } from "./registry.ts";
+import { type CatalogNotebook, type HostCatalog, HostCatalogs, type NotebookSession, serverUrlOf, sessionsOf } from "./catalog.ts";
+import { type HostRecord, readHostRecords } from "./hosts.ts";
 import type { Attachment } from "./render.ts";
-import { type StreamResult, streamSession } from "./sse.ts";
+import { type StreamResult, streamNotebook } from "./sse.ts";
 import { type PairTarget, sameServer } from "./touch.ts";
 
 export type Mode =
@@ -24,8 +25,8 @@ export type Connection = "idle" | "searching" | "connecting" | "connected" | "di
 export interface WatcherOptions {
   io: Io;
   cwd: string;
-  token?: string;
-  extraUrls?: string[];
+  /** The host records of the running marimo servers; defaults to marimo's private records. */
+  findHosts?: () => Promise<HostRecord[]>;
   pollMs?: number;
   /** Most notebooks followed at once in auto mode. */
   maxNotebooks?: number;
@@ -34,11 +35,7 @@ export interface WatcherOptions {
 
 type Target = NotebookSession & { real: string };
 
-/** How long a server that named no single notebook is left alone before it is asked again. */
-const WAITING_RETRY_MS = 60_000;
 const OBSERVATION_DISCONNECTED = "Notebook observation disconnected.";
-
-const consumerId = (): string => `pi-marimo-${Math.random().toString(36).slice(2, 10)}`;
 
 /** A followed notebook, as the hosts see it. */
 export interface Followed {
@@ -56,8 +53,11 @@ export interface Followed {
   engaged?: boolean;
 }
 
-/** A running server whose notebook is open in no browser, as the hosts see it. */
-export interface Waiting extends WaitingNotebook {
+/** A notebook of a running server that has no kernel yet, as the hosts see it. */
+export interface Waiting {
+  url: string;
+  path: string;
+  notebookId: string;
   /** The notebook's file with symlinks resolved, comparable with followed notebooks' `canonicalPath`. */
   canonicalPath: string;
   /** In pinned mode, the pinned path it matched (as pinned). */
@@ -83,13 +83,11 @@ class Follower {
   /** When this session's agent last worked in the notebook (0: never). */
   touchedAt = 0;
   private stopped = false;
-  private identityUnavailable = false;
   private current?: Cancellable<unknown>;
   private sleep?: Cancellable<void>;
-  private readonly id = consumerId();
   readonly loop: Promise<void>;
 
-  constructor(public target: Target, private readonly options: WatcherOptions, private readonly changed: () => void) {
+  constructor(public target: Target, private readonly options: WatcherOptions, private readonly hostFor: (url: string) => Promise<HostRecord | undefined>, private readonly changed: () => void) {
     this.notebook = new NotebookState(() => this.changed());
     this.loop = this.run();
   }
@@ -97,26 +95,19 @@ class Follower {
   get attachment(): Attachment {
     return {
       url: this.target.url, sessionId: this.target.sessionId, path: this.target.path,
-      ...(this.target.notebookId ? { notebookId: this.target.notebookId } : {}),
-      ...(this.target.pairSessionId ? { pairSessionId: this.target.pairSessionId } : {}),
+      notebookId: this.target.notebookId, runtimeId: this.target.runtimeId,
     };
   }
 
-  /** Point at a new session for the same file (a page reload) and reconnect. */
+  /** Point at a new kernel of the same notebook (a restart) and reconnect. */
   retarget(target: Target): void {
-    const sameRouting = target.sessionId === this.target.sessionId;
-    const sameIdentity = sameRouting && target.pairSessionId === this.target.pairSessionId;
-    const downgraded = sameRouting && !!this.target.pairSessionId?.trim() && !target.pairSessionId?.trim();
-    if (this.identityUnavailable === downgraded && (downgraded || sameIdentity)) return;
-    this.identityUnavailable = downgraded;
-    // Keep the known ID, but replace the object to invalidate in-flight lookup and replay.
-    this.target = downgraded ? { ...this.target } : target;
+    if (target.notebookId === this.target.notebookId && target.runtimeId === this.target.runtimeId) return;
+    this.target = target;
     this.seesBrowserEdits = false;
-    if (downgraded) this.observationError = OBSERVER_LOOKUP_UNAVAILABLE;
     this.notebook.reset();
     this.current?.cancel();
     this.sleep?.cancel();
-    this.connection = downgraded ? "disconnected" : "connecting";
+    this.connection = "connecting";
     this.changed();
   }
 
@@ -134,15 +125,14 @@ class Follower {
   }
 
   private async observe(target: Target): Promise<StreamResult | undefined> {
-    const { io, token } = this.options;
-    const resolved = await resolveObserverConnection(io, target, this.id, token).catch((error: Error) => error);
+    const { io } = this.options;
+    const host = await this.hostFor(target.url).catch(() => undefined);
     const current = () => !this.stopped && target === this.target;
     if (!current()) return undefined;
-    if (resolved instanceof Error) return { kind: "http-error", reason: resolved.message };
+    if (!host) return { kind: "http-error", reason: "No marimo host record for this server." };
 
-    const stream = streamSession({
-      io, url: target.url, sessionId: resolved.consumerId, file: target.path, token,
-      expectedStableSessionId: resolved.expectedStableSessionId,
+    const stream = streamNotebook({
+      io, host, notebookId: target.notebookId, expectedRuntimeId: target.runtimeId,
       onMessage: (op, data) => {
         if (!current()) return;
         const changed = this.notebook.apply(op, data);
@@ -164,19 +154,15 @@ class Follower {
     const pollMs = this.options.pollMs ?? 5000;
     while (!this.stopped) {
       const target = this.target;
-      let result: StreamResult | undefined;
-      if (!this.identityUnavailable) {
-        this.set("connecting");
-        if (this.stopped || target !== this.target) continue;
-        result = await this.observe(target).catch(() => undefined);
-        if (this.stopped || target !== this.target) continue;
-        this.seesBrowserEdits = false;
-        this.notebook.reset();
-        // Server close reasons are not suitable for diagnostics; only surface our own.
-        this.observationError = (result?.kind !== "closed" ? result?.reason : undefined) ?? OBSERVATION_DISCONNECTED;
-        this.set("disconnected");
-        if (this.stopped || target !== this.target) continue;
-      }
+      this.set("connecting");
+      if (this.stopped || target !== this.target) continue;
+      const result = await this.observe(target).catch(() => undefined);
+      if (this.stopped || target !== this.target) continue;
+      this.seesBrowserEdits = false;
+      this.notebook.reset();
+      this.observationError = result?.reason ?? OBSERVATION_DISCONNECTED;
+      this.set("disconnected");
+      if (this.stopped || target !== this.target) continue;
       // Dropped streams reconnect quickly; refused ones wait for the next poll.
       this.sleep = this.options.io.sleep(result?.kind === "ended" ? 1000 : pollMs);
       await this.sleep.done;
@@ -201,12 +187,19 @@ export class MarimoWatcher {
   private readonly engagedPaths = new Set<string>();
   // Canonical paths of the notebooks this session opened itself (/marimo edit, /marimo new): followed in any mode but off.
   private readonly includedPaths = new Set<string>();
-  // What each idle server said it serves, so it is asked once, not every poll.
-  private readonly waitingProbes = new Map<string, { at: number; found?: WaitingNotebook }>();
+  private readonly findHosts: () => Promise<HostRecord[]>;
+  private catalogs?: HostCatalogs;
+  /** Reopen the catalog streams at the next scan: marimo announces new files only when a stream connects. */
+  private rescan = false;
   // Directories below the cwd, by whether they hold a Git repository of their own.
   private readonly repoDirs = new Map<string, boolean>();
 
-  constructor(private readonly options: WatcherOptions) {}
+  constructor(private readonly options: WatcherOptions) {
+    this.findHosts = options.findHosts ?? (() => readHostRecords());
+  }
+
+  private readonly hostFor = async (url: string): Promise<HostRecord | undefined> =>
+    (await this.findHosts()).find((h) => sameServer(serverUrlOf(h), url));
 
   /** Followers, the current one first, then by most recent use. */
   private ranked(): Follower[] {
@@ -245,7 +238,7 @@ export class MarimoWatcher {
   get attachment(): Attachment | undefined {
     const active = this.active;
     if (active) return active.attachment;
-    return this.mode.kind === "pinned" ? { url: "", sessionId: "", path: this.mode.paths[0]! } : undefined;
+    return this.mode.kind === "pinned" ? { url: "", sessionId: "", path: this.mode.paths[0]!, notebookId: "", runtimeId: "" } : undefined;
   }
 
   get connection(): Connection {
@@ -272,7 +265,8 @@ export class MarimoWatcher {
   private candidates(t: PairTarget): Follower[] {
     let matches = [...this.followers.values()];
     if (t.url) matches = matches.filter((f) => sameServer(f.target.url, t.url!));
-    if (t.session) matches = matches.filter((f) => f.target.sessionId === t.session);
+    if (t.notebook) matches = matches.filter((f) => f.target.notebookId === t.notebook);
+    else if (t.session) matches = matches.filter((f) => f.target.sessionId === t.session || f.target.notebookId === t.session);
     else if (t.file) {
       const file = t.file.replace(/^\.\//, "");
       matches = matches.filter((f) => f.target.path === file || f.target.real === file || f.target.path.endsWith(`/${file}`) || f.target.real.endsWith(`/${file}`));
@@ -329,6 +323,7 @@ export class MarimoWatcher {
   include(paths: readonly string[]): void {
     for (const p of paths) this.includedPaths.add(p);
     this.scanned = false;
+    this.rescan = true;
     this.wake?.();
   }
 
@@ -356,6 +351,7 @@ export class MarimoWatcher {
   start(): void {
     if (!this.stopped) return;
     this.stopped = false;
+    this.catalogs = new HostCatalogs(this.options.io, this.findHosts, () => this.wake?.());
     this.loop = this.run();
   }
 
@@ -363,6 +359,8 @@ export class MarimoWatcher {
   async stop(): Promise<void> {
     this.stopped = true;
     this.wake?.();
+    this.catalogs?.dispose();
+    this.catalogs = undefined;
     const loops = [...this.followers.values()].map((f) => { f.stop(); return f.loop; });
     this.followers.clear();
     await Promise.race([Promise.all([this.loop, ...loops]).catch(() => undefined), this.options.io.sleep(1000).done]);
@@ -371,6 +369,7 @@ export class MarimoWatcher {
   setMode(mode: Mode): void {
     this.mode = mode;
     this.scanned = false;
+    this.rescan = true;
     this.wake?.();
   }
 
@@ -382,13 +381,13 @@ export class MarimoWatcher {
     }
   }
 
-  /** Wait for this exact session, not merely a completed scan or another notebook. */
-  async waitForReady(target: { url: string; path: string; sessionId: string }, ms: number): Promise<boolean> {
+  /** Wait for this notebook, not merely a completed scan or another notebook. */
+  async waitForReady(target: { url: string; path: string }, ms: number): Promise<boolean> {
     const real = await this.real(target.path);
     this.refresh();
     const end = Date.now() + ms;
     while (!this.stopped) {
-      if (this.followed().some(f => sameServer(f.attachment.url, target.url) && f.canonicalPath === real && f.attachment.sessionId === target.sessionId && f.connection === "connected" && f.notebook.ready)) return true;
+      if (this.followed().some(f => sameServer(f.attachment.url, target.url) && f.canonicalPath === real && f.connection === "connected" && f.notebook.ready)) return true;
       const remaining = end - Date.now();
       if (remaining <= 0) break;
       await this.options.io.sleep(Math.min(50, remaining)).done;
@@ -399,11 +398,13 @@ export class MarimoWatcher {
   /** Rescan now instead of at the next poll, including when a scan is already in flight. */
   refresh(): void {
     this.refreshGeneration++;
+    this.rescan = true;
     this.wake?.();
   }
 
-  async list(options: { strict?: boolean } = {}): Promise<NotebookSession[]> {
-    return findNotebooks(this.options.io, { token: this.options.token, extraUrls: this.options.extraUrls, ...options });
+  async list(): Promise<NotebookSession[]> {
+    await this.catalogs?.sync(false);
+    return sessionsOf(this.catalogs?.list() ?? []);
   }
 
   private async real(path: string): Promise<string> {
@@ -440,24 +441,21 @@ export class MarimoWatcher {
     return true;
   }
 
-  /** The idle servers' notebooks that this mode shows (see waiting). */
-  private async scanWaiting(idle: string[]): Promise<Waiting[]> {
+  /** The notebooks without a kernel that this mode shows (see waiting). */
+  private async scanWaiting(catalogs: readonly HostCatalog[]): Promise<Waiting[]> {
     const mode = this.mode;
-    // Asking a server which notebook it serves costs a page load and a POST, and the answer does not
-    // change while it runs: ask once (again after a while when it named none), not on every poll.
-    const now = Date.now();
-    const idleSet = new Set(idle);
-    for (const url of this.waitingProbes.keys()) if (!idleSet.has(url)) this.waitingProbes.delete(url);
-    const found = (await Promise.all(idle.map(async (url) => {
-      const known = this.waitingProbes.get(url);
-      if (known && (known.found || now - known.at < WAITING_RETRY_MS)) return known.found;
-      const w = await waitingNotebook(this.options.io, url, this.options.token).catch(() => undefined);
-      this.waitingProbes.set(url, { at: now, ...(w ? { found: w } : {}) });
-      return w;
-    }))).filter((w): w is WaitingNotebook => w !== undefined);
-    const withReal: Waiting[] = [];
-    for (const w of found) withReal.push({ ...w, canonicalPath: await this.real(w.path) });
-    let shown: Waiting[];
+    // A server started on one file lists that file only; a directory's notebooks wait only when named.
+    const candidates: Array<{ url: string; notebook: CatalogNotebook; only: boolean }> = [];
+    for (const c of catalogs) {
+      const files = c.notebooks.filter((n) => n.path);
+      for (const n of files) {
+        if (n.runtime?.status === "ready" || n.runtime?.status === "starting") continue;
+        candidates.push({ url: c.url, notebook: n, only: files.length === 1 });
+      }
+    }
+    const withReal: Array<Waiting & { only: boolean }> = [];
+    for (const { url, notebook, only } of candidates) withReal.push({ url, path: notebook.path!, notebookId: notebook.notebookId, canonicalPath: await this.real(notebook.path!), only });
+    let shown: Array<Waiting & { only: boolean }>;
     if (mode.kind === "pinned") {
       const pinned = new Map<string, string>();
       for (const p of mode.paths) pinned.set(await this.real(p), p);
@@ -466,27 +464,25 @@ export class MarimoWatcher {
       this.realCwd ??= await this.real(this.options.cwd);
       const cwd = this.realCwd;
       shown = [];
-      for (const w of withReal) if (this.includedPaths.has(w.canonicalPath) || (await this.local(w.canonicalPath, cwd))) shown.push(w);
+      for (const w of withReal) if (this.includedPaths.has(w.canonicalPath) || (w.only && await this.local(w.canonicalPath, cwd))) shown.push(w);
     }
-    return shown.sort((a, b) => (a.canonicalPath < b.canonicalPath ? -1 : a.canonicalPath > b.canonicalPath ? 1 : a.url < b.url ? -1 : 1)).slice(0, this.options.maxNotebooks ?? 8);
+    return shown.map(({ only: _only, ...w }) => w).sort((a, b) => (a.canonicalPath < b.canonicalPath ? -1 : a.canonicalPath > b.canonicalPath ? 1 : a.url < b.url ? -1 : 1)).slice(0, this.options.maxNotebooks ?? 8);
   }
 
-  /** The notebooks to follow now, keyed by server and file, and the servers waiting for their notebook to be opened. */
+  /** The notebooks to follow now, keyed by server and file, and those waiting for a kernel. */
   private async targets(): Promise<{ targets: Map<string, Target>; waiting: Waiting[] }> {
     const mode = this.mode;
     const out = new Map<string, Target>();
-    if (mode.kind === "off") return { targets: out, waiting: [] };
-    const servers = await scanServers(this.options.io, { token: this.options.token, extraUrls: this.options.extraUrls });
-    // Keep previously selected targets while their registry is unavailable. A follower
-    // still verifies its target before every connection; only an empty listing means idle.
-    const sessions = servers.flatMap(s => s.unavailable
-      ? [...this.followers.values()].filter(f => f.target.url === s.url).map(f => f.target)
-      : s.sessions);
-    const waiting = await this.scanWaiting(servers.filter(s => !s.unavailable && s.sessions.length === 0).map(s => s.url));
+    if (mode.kind === "off" || !this.catalogs) return { targets: out, waiting: [] };
+    const rescan = this.rescan;
+    this.rescan = false;
+    await this.catalogs.sync(rescan);
+    const catalogs = this.catalogs.list();
+    // A catalog keeps what it last knew while its stream is down, so a hiccup does not drop notebooks.
+    const sessions = sessionsOf(catalogs);
+    const waiting = await this.scanWaiting(catalogs);
     const real = new Map<NotebookSession, string>();
     for (const s of sessions) real.set(s, await this.real(s.path));
-    // Several sessions can hold one file (a closed tab's session lingers);
-    // marimo lists them oldest first, so the newest wins.
     const add = (s: NotebookSession): void => {
       const path = real.get(s)!;
       out.set(`${s.url} ${path}`, { ...s, real: path });
@@ -523,7 +519,7 @@ export class MarimoWatcher {
       const follower = this.followers.get(key);
       if (follower) follower.retarget(target);
       else {
-        this.followers.set(key, new Follower(target, this.options, () => this.options.onChange()));
+        this.followers.set(key, new Follower(target, this.options, this.hostFor, () => this.options.onChange()));
         changed = true;
       }
     }

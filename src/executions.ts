@@ -51,7 +51,7 @@ export interface ExecutionDependencies {
   /** Apply explicit argv, remembered own-server argv/cwd, then serverCommand fallback. */
   command(followed: Followed, config: ExecutionConfig, cwd: string): { command: string[]; cwd: string };
   /** Existing writable-target path; may reuse followed.attachment without opening a new consumer. */
-  acquireTarget(followed: Followed): Promise<{ url: string; sessionId: string; pairSessionId?: string; notebookId?: string }>;
+  acquireTarget(followed: Followed): Promise<{ url: string; sessionId: string; notebookId: string; runtimeId: string }>;
   engage(followed: Followed): void;
   host?: () => ExecutionHost;
   id?: () => string;
@@ -68,12 +68,12 @@ export interface ExecutionReply {
 
 const terminal = (r: ExecutionRecord): boolean => !["starting", "running", "reconnecting"].includes(r.state);
 const completionId = (id: string): string => `pi-marimo-execution:${id}`;
-const targetOf = ({ attachment: { url, path, sessionId, pairSessionId, notebookId }, canonicalPath }: Followed): ExecutionTarget =>
-  ({ url, path, canonicalPath: canonicalPath ?? path, sessionId, ...(pairSessionId === undefined ? {} : { pairSessionId }), ...(notebookId === undefined ? {} : { notebookId }) });
+const targetOf = ({ attachment: { url, path, sessionId, notebookId, runtimeId }, canonicalPath }: Followed): ExecutionTarget =>
+  ({ url, path, canonicalPath: canonicalPath ?? path, sessionId, notebookId, runtimeId });
 const busyCells = (f: Followed): string[] => [...f.notebook.cells.values()].filter(c => c.status === "running" || c.status === "queued").map(c => c.id);
 const sameTarget = (a: ExecutionTarget, b: ExecutionTarget): boolean => sameServer(a.url, b.url) && a.canonicalPath === b.canonicalPath && a.sessionId === b.sessionId;
 // Exact kernel identity for both dispatch currency and watch reuse, not native busy exclusion.
-const sameKernel = (a: ExecutionTarget, b: ExecutionTarget): boolean => sameTarget(a, b) && a.pairSessionId === b.pairSessionId;
+const sameKernel = (a: ExecutionTarget, b: ExecutionTarget): boolean => sameTarget(a, b) && a.runtimeId === b.runtimeId;
 const reply = (text: string, details: Record<string, unknown>): ExecutionReply => ({ content: [{ type: "text", text }], details });
 const offNotice = "Automatic continuation is disabled by completion.mode=off.";
 
@@ -86,9 +86,7 @@ function savedRecord(value: unknown): value is ExecutionRecord {
   const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every(v => typeof v === "string");
   return !!r && r.version === 1 && typeof r.id === "string" && r.id.length > 0 &&
     !!owner && typeof owner.sessionId === "string" && owner.sessionId.length > 0 && typeof owner.anchorId === "string" && owner.anchorId.length > 0 &&
-    !!target && [target.url, target.path, target.canonicalPath, target.sessionId].every(v => typeof v === "string" && v.length > 0) &&
-    (target.pairSessionId === undefined || (typeof target.pairSessionId === "string" && target.pairSessionId.length > 0)) &&
-    (target.notebookId === undefined || (typeof target.notebookId === "string" && target.notebookId.length > 0)) &&
+    !!target && [target.url, target.path, target.canonicalPath, target.sessionId, target.notebookId, target.runtimeId].every(v => typeof v === "string" && v.length > 0) &&
     (r.kind === "execute" || r.kind === "watch") && typeof r.label === "string" &&
     typeof r.state === "string" && ["starting", "running", "reconnecting", "succeeded", "failed", "interrupted", "unknown"].includes(r.state) &&
     typeof r.startedAt === "number" && Number.isFinite(r.startedAt) && (r.endedAt === undefined || typeof r.endedAt === "number" && Number.isFinite(r.endedAt)) &&
@@ -246,8 +244,7 @@ export class ExecutionSession {
     const isCurrent = () => this.ctx === ctx && this.sessionId === sessionId && this.deps.followed().some(o => o.notebook === f.notebook && o.connection === "connected" && o.notebook.ready && sameKernel(targetOf(o), original)) && !busyCells(f).length;
     this.assertNotBusy(f);
     const acquired = await this.deps.acquireTarget(f);
-    const { pairSessionId: _attached, notebookId: _notebook, ...rest } = original;
-    const target: ExecutionTarget = { ...rest, url: acquired.url, sessionId: acquired.sessionId, ...(acquired.pairSessionId ? { pairSessionId: acquired.pairSessionId } : {}), ...(acquired.notebookId ? { notebookId: acquired.notebookId } : {}) };
+    const target: ExecutionTarget = { ...original, url: acquired.url, sessionId: acquired.sessionId, notebookId: acquired.notebookId, runtimeId: acquired.runtimeId };
     // A nested guard records a specific refusal before a native handle exists.
     if (guard && !guard(target)) throw new Error("Notebook target or nested arguments changed; nothing was submitted.");
     if (!sameKernel(target, original) || !isCurrent()) throw new Error("Notebook session changed or kernel is busy; nothing was submitted.");

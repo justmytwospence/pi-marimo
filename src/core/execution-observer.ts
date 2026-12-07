@@ -1,12 +1,12 @@
 // Passive, exact-session evidence for notebook-wide execution waves. This is
 // deliberately independent of the resettable document/UI state. The host owns
-// pooling and subscription lifetimes; this class owns only a kiosk stream.
+// pooling and subscription lifetimes; this class owns only a notebook event stream.
 
 import { randomUUID } from "node:crypto";
 import type { Cancellable, Io } from "./io.ts";
+import { type HostRecord, findHost as defaultFindHost } from "./hosts.ts";
 import { nodeIo } from "./node-io.ts";
-import { type ObserverConnection, resolveObserverConnection } from "./registry.ts";
-import { streamSession } from "./sse.ts";
+import { streamNotebook } from "./sse.ts";
 
 export type WaveState = "running" | "reconnecting" | "succeeded" | "failed" | "interrupted" | "unknown";
 
@@ -27,9 +27,9 @@ export interface WaveSnapshot {
 }
 
 interface ObserverOptions {
-  target: { url: string; path: string; sessionId: string; pairSessionId?: string };
+  target: { url: string; path: string; sessionId: string; notebookId: string; runtimeId: string };
   io?: Io;
-  token?: string;
+  findHost?: (url: string) => Promise<HostRecord | undefined>;
   now?: () => number;
   id?: () => string;
   onChange?: (snapshot: WaveSnapshot) => void;
@@ -59,13 +59,9 @@ export class ExecutionWaveObserver {
   private readonly now: () => number;
   private readonly makeId: () => string;
   private readonly target: ObserverOptions["target"];
-  /** Learned only from a kernel-ready accepted by the stream. Never cleared on disconnect. */
-  private pinnedStableSessionId?: string;
-  private readonly token?: string;
+  private readonly findHost: (url: string) => Promise<HostRecord | undefined>;
   private readonly graceMs: number;
   private readonly retryMs: number;
-  /** This observer's own consumer id, stable across reconnects. */
-  private readonly ownId = `pi-marimo-observer-${randomUUID()}`;
   private connection: WaveSnapshot["connection"] = "stopped";
   private reason?: string;
   private wave?: NonNullable<WaveSnapshot["wave"]>;
@@ -90,7 +86,7 @@ export class ExecutionWaveObserver {
     this.now = options.now ?? Date.now;
     this.makeId = options.id ?? randomUUID;
     this.target = { ...options.target };
-    this.token = options.token ?? process.env.MARIMO_TOKEN;
+    this.findHost = options.findHost ?? defaultFindHost;
     this.graceMs = options.graceMs ?? 30_000;
     this.retryMs = options.retryMs ?? 1000;
     for (const id of options.seedBusyCells ?? []) {
@@ -160,20 +156,18 @@ export class ExecutionWaveObserver {
     this.changed();
     // A listener may synchronously release the last host reference.
     if (!this.active || generation !== this.generation) return;
-    const target = this.pinnedStableSessionId === undefined ? this.target : { ...this.target, pairSessionId: this.pinnedStableSessionId };
-    void resolveObserverConnection(this.io, target, this.ownId, this.token).then(
-      resolved => this.open(generation, resolved),
-      (error: Error) => this.disconnected(generation, error.message),
+    void this.findHost(this.target.url).then(
+      host => host ? this.open(generation, host) : this.disconnected(generation, "No marimo host record for this server."),
+      () => this.disconnected(generation, "No marimo host record for this server."),
     );
     this.armGrace();
   }
 
-  private open(generation: number, connection: ObserverConnection): void {
+  private open(generation: number, host: HostRecord): void {
     if (!this.active || generation !== this.generation) return;
     try {
-      const stream = streamSession({
-        io: this.io, url: this.target.url, sessionId: connection.consumerId, file: this.target.path, token: this.token,
-        expectedStableSessionId: connection.expectedStableSessionId,
+      const stream = streamNotebook({
+        io: this.io, host, notebookId: this.target.notebookId, expectedRuntimeId: this.target.runtimeId,
         onMessage: (op, data) => {
           if (this.active && generation === this.generation) this.message(op, record(data));
         },
@@ -213,8 +207,6 @@ export class ExecutionWaveObserver {
 
   private message(op: string, data: Record<string, unknown>): void {
     if (op === "kernel-ready") {
-      const stable = data.stable_session_id;
-      if (typeof stable === "string" && stable.trim()) this.pinnedStableSessionId ??= stable;
       // No replay barrier and no run completion can be inferred from readiness.
       this.attemptAt = undefined;
       this.connection = "connected";

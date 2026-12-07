@@ -3,8 +3,8 @@
 // Lens (https://marimo-team.github.io/marimo-lens/) is an anywidget whose Python model
 // owns a synced `_state` trait: {revision, nextLabel, currentSelectionId, selections,
 // history}. marimo sends widget state to every frontend as `model-lifecycle` messages
-// (open, update, close) and replays the open state to consumers that join later, so a
-// kiosk consumer sees every selection without running anything in the kernel. Image
+// (open, update, close), so an observer sees every selection without running anything in the
+// kernel. The host stream's snapshot does not replay a widget's open state to a late joiner. Image
 // bytes never travel in the trait; activity and reveals are ephemeral custom messages
 // and are ignored.
 

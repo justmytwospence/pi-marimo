@@ -1,12 +1,13 @@
 // Opt-in against a real marimo: PI_MARIMO_LIVE_TEST=1 and `marimo` on PATH. What the view does to a
 // notebook, end to end: Pi starts the server, opens the notebook without a browser, runs its cells,
 // sets a widget, runs Python in the scratchpad, and marks a cell with marimo-lens 0.2.3.
+import { spawn } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
 import { CellOperations, CODE_MODE_HELP } from "../src/cells.js";
 import { sourceHash } from "../src/core/cell-operation.js";
-import { EditCellService } from "../src/core/edit-cell.js";
+import { EditCellService, type ScratchExecute } from "../src/core/edit-cell.js";
 import { ExecutionHost } from "../src/core/execution.js";
 import { ExecutionWaveObserver } from "../src/core/execution-observer.js";
 import { NotebookState } from "../src/core/notebook.js";
@@ -23,25 +24,30 @@ import { NotebookView } from "../src/ui/view.js";
 
 const live = marimoEnabled();
 
+/** Scratch runs against the fixture's own server, whose host record is in its private state directory. */
+const scratchOn = (fixture: { findHost: Parameters<typeof runScratch>[5] }): ScratchExecute => (target, code, onEvent, signal) =>
+  runScratch(target, code, onEvent, signal, undefined, fixture.findHost);
+
 async function startNotebook(name: string, source: string) {
   const fixture = liveMarimoFixture();
   const file = join(fixture.dir, name);
   writeFileSync(file, source);
   const url = await fixture.start(file);
-  const sessionId = await fixture.attach(file);
+  const { notebookId, runtimeId } = await fixture.attach(file);
+  const sessionId = `host-${notebookId}`;
   const watcher = fixture.watch();
-  const followed = await fixture.follow(file, sessionId);
-  return { fixture, file, url, sessionId, watcher, followed };
+  const followed = await fixture.follow(file);
+  return { fixture, file, url, sessionId, notebookId, runtimeId, watcher, followed };
 }
 
 test.skipIf(!live)("package-list-read-only in a disposable fixture session", async () => {
-  const { file, sessionId, watcher, followed } = await startNotebook("packages.py", NOTEBOOK);
+  const { fixture, file, sessionId, watcher, followed } = await startNotebook("packages.py", NOTEBOOK);
   let client: PackageClient | undefined;
   try {
     client = new PackageClient({
       target: followed.attachment, filename: file, notebook: followed.notebook,
       isCurrent: () => watcher.followed().some(f => f.notebook === followed.notebook && f.attachment.sessionId === sessionId),
-      isConnected: () => followed.connection === "connected", executeOnce: runScratch, reconcile: () => undefined,
+      isConnected: () => followed.connection === "connected", executeOnce: scratchOn(fixture), reconcile: () => undefined,
       timeoutMs: 30_000,
     });
     // Deliberately no install/upgrade/remove here, even on disposable notebooks:
@@ -106,18 +112,18 @@ async function until<T>(check: () => T | undefined | false, ms = 30_000, diagnos
   }
 }
 
-// Regression: the execution observer's kiosk stream once connected under the headless session's own
-// id; when it closed, marimo dropped that id's registration and answered every later widget change 403.
+// Regression: the execution observer once connected as the notebook's own consumer;
+// when it closed, marimo dropped that consumer and answered every later widget change 403.
 test.skipIf(!live)("observing an execution leaves the notebook's own session writable", async () => {
-  const { fixture, file, url, sessionId, followed } = await startNotebook("nb.py", NOTEBOOK);
+  const { fixture, file, url, sessionId, notebookId, runtimeId, followed } = await startNotebook("nb.py", NOTEBOOK);
   const nb = followed.notebook;
-  const target = { url, sessionId };
-  await runCells(target, nb.ordered().map((c) => ({ id: c.id, code: c.code })));
+  const target = followed.attachment;
+  await runCells(target, nb.ordered().map((c) => ({ id: c.id })), undefined, fixture.findHost);
   const slider = await until(() => nb.ordered().map((c) => c.output?.widgets?.[0]).find((w) => w?.kind === "slider"));
   await setUiValues(target, [slider.objectId], [4]);
   for (let round = 0; round < 2; round++) {
     const states: string[] = [];
-    const observer = new ExecutionWaveObserver({ target: { url, path: file, sessionId }, io: fixture.io, token: "", onChange: (snapshot) => states.push(snapshot.connection) });
+    const observer = new ExecutionWaveObserver({ target: { url, path: file, sessionId, notebookId, runtimeId }, io: fixture.io, findHost: fixture.findHost, onChange: (snapshot) => states.push(snapshot.connection) });
     onTestFinished(() => observer.stop());
     observer.start();
     try {
@@ -135,7 +141,7 @@ test.skipIf(!live)("a notebook Pi starts: run, set a widget, run Python, mark a 
   const { fixture, sessionId, followed: f } = await startNotebook("nb.py", NOTEBOOK);
   expect(f.attachment.sessionId).toBe(sessionId);
   const nb = f.notebook;
-  await runCells(f.attachment, nb.ordered().map((c) => ({ id: c.id, code: c.code })), undefined, undefined, fixture.findHost);
+  await runCells(f.attachment, nb.ordered().map((c) => ({ id: c.id })), undefined, fixture.findHost);
   const doubled = await until(() => nb.ordered().find((c) => c.code.includes("doubled =") && scalarResult(c.output) === "6"), 30_000, () => nb.ordered());
   // Terminal parsing is asynchronous: an output event need not have flushed stdout yet.
   await until(() => doubled.console?.some(line => line.stream === "stdout" && line.text === "doubled=6"), 30_000, () => doubled);
@@ -148,7 +154,7 @@ test.skipIf(!live)("a notebook Pi starts: run, set a widget, run Python, mark a 
   expect(doubled.lastRunMs).toBeGreaterThanOrEqual(0);
 
   const events: ScratchEvent[] = [];
-  const result = await runScratch(f.attachment, "print(n.value + 1)", undefined, (e) => events.push(e));
+  const result = await runScratch(f.attachment, "print(n.value + 1)", (e) => events.push(e), undefined, undefined, fixture.findHost);
   expect(events).toContainEqual({ stream: "stdout", text: "8" });
   expect(result.success).toBe(true);
 
@@ -220,7 +226,7 @@ test.skipIf(!live)("keyboard controls update kernel values; table cursor, full v
   try {
     expect(f.attachment.sessionId).toBe(sessionId);
     const nb = f.notebook;
-    await runCells(f.attachment, nb.ordered().map(c => ({ id: c.id, code: c.code })), undefined, undefined, fixture.findHost);
+    await runCells(f.attachment, nb.ordered().map(c => ({ id: c.id })), undefined, fixture.findHost);
     const result = await until(() => nb.ordered().find(c => c.code.includes("keyboard_result =") && scalarResult(c.output) === "6"));
     const count = await until(() => nb.ordered().find(c => c.code.includes("selection_count =") && scalarResult(c.output) === "0"));
     const slider = await until(() => nb.ordered().find(c => c.code.includes("n = mo.ui.slider") && c.output?.widgets?.some(w => w.kind === "slider")));
@@ -311,7 +317,7 @@ test.skipIf(!live)("keyboard controls update kernel values; table cursor, full v
     await Promise.all(mutations);
     await until(() => scalarResult(count.output) === "1", 30_000, () => count);
     const events: ScratchEvent[] = [];
-    const selected = await runScratch(f.attachment, 'print(cities.value == [{"city": "Rome", "population": 22}])', undefined, event => events.push(event));
+    const selected = await scratchOn(fixture)(f.attachment, 'print(cities.value == [{"city": "Rome", "population": 22}])', event => events.push(event), fixture.signal);
     expect(selected.success).toBe(true);
     expect(events).toContainEqual({ stream: "stdout", text: "True" });
     press(" ");
@@ -342,17 +348,17 @@ if __name__ == "__main__":
 `;
 
 test.skipIf(!live)("save API: save-only, canonical source, explicit run, and stale-source conflict", async () => {
-  const { file, sessionId, watcher, followed } = await startNotebook("save-fixture.py", SAVE_NOTEBOOK);
+  const { fixture, file, sessionId, watcher, followed } = await startNotebook("save-fixture.py", SAVE_NOTEBOOK);
   let editor: EditCellService | undefined;
   try {
     expect(followed.attachment.sessionId).toBe(sessionId);
     const nb = followed.notebook;
     const target = followed.attachment;
-    const initialRun = await runScratch(target, `import marimo._code_mode as cm
+    const initialRun = await scratchOn(fixture)(target, `import marimo._code_mode as cm
 async with cm.get_context() as ctx:
     for cell_id in ${JSON.stringify(nb.order)}:
         ctx.run_cell(cell_id)
-`, undefined, () => {});
+`, () => {}, fixture.signal);
     expect(initialRun.success).toBe(true);
     const cell = await until(() => nb.ordered().find((c) => c.code.includes("save_probe =") && scalarResult(c.output) === "1" && c.status === "idle"), 30_000, () => nb.ordered());
     const original = cell.code;
@@ -360,11 +366,11 @@ async with cm.get_context() as ctx:
     // Read the code-mode document, not just the service's local state.
     const inspect = async () => {
       const events: ScratchEvent[] = [];
-      const result = await runScratch(target, `import json
+      const result = await scratchOn(fixture)(target, `import json
 import marimo._code_mode as cm
 async with cm.get_context() as ctx:
     print("save-fixture:" + json.dumps({"code": ctx.cells[${JSON.stringify(cell.id)}].code}))
-`, undefined, (event) => events.push(event));
+`, (event) => events.push(event), fixture.signal);
       if (!result.success) throw new Error(events.filter((event) => event.stream === "stderr").map((event) => event.text).reverse().join("\n") || JSON.stringify(result));
       const line = events.find((event) => event.stream === "stdout" && event.text.startsWith("save-fixture:"));
       expect(line).toBeDefined();
@@ -372,6 +378,7 @@ async with cm.get_context() as ctx:
     };
     editor = new EditCellService({
       target,
+      execute: scratchOn(fixture),
       notebook: nb,
       isCurrent: () => watcher.followed().some((f) => f.notebook === nb && f.attachment.path === file && f.attachment.sessionId === sessionId && f.connection === "connected"),
       reconcile: async () => {
@@ -408,7 +415,12 @@ test.skipIf(!live)("guarded cell batch uses the CLI, leaves a save-only cell, an
   const nb = followed.notebook;
   const original = nb.ordered()[0]!;
   const originalCode = original.code;
-  const host = new ExecutionHost();
+  // The CLI finds the host record in the fixture's private state directory, like its server.
+  const host = new ExecutionHost({
+    spawn: (bin, args, options) => spawn(bin, args, { ...options, env: fixture.env }),
+    killGroup: (pid, signal) => { process.kill(-pid, signal); },
+    observerFactory: options => new ExecutionWaveObserver({ ...options, io: fixture.io, findHost: fixture.findHost }),
+  });
   onTestFinished(() => host.dispose());
   const operations = new CellOperations({ select: () => selected, followed: () => [selected], engage: () => {} });
   let selected = followed;
@@ -519,28 +531,26 @@ test.skipIf(!live)("Pi saves and explicitly runs in the browser-owned lazy kerne
   writeFileSync(file, browserSaveNotebook(sentinel));
   writeFileSync(join(fixture.dir, "pyproject.toml"), '[tool.marimo.runtime]\nauto_instantiate = false\non_cell_change = "lazy"\n');
   const url = await fixture.start(file);
-  const sessionId = "browser-owner";
-  const browser = await fixture.openBrowser(file, sessionId);
-  const sessions = await fixture.sessions();
-  expect(sessions).toEqual([expect.objectContaining({ sessionId, path: file, pairSessionId: expect.any(String) })]);
-  expect(browser.messages.find(({ op }) => op === "kernel-ready")?.data).toMatchObject({
-    kiosk: false, consumer_capabilities: { edit: true }, stable_session_id: sessions[0]!.pairSessionId,
-  });
+  const browser = await fixture.openBrowser(file, "browser-owner");
+  const kernels = await fixture.kernels();
+  expect(kernels).toEqual([expect.objectContaining({ path: file, runtimeId: expect.any(String) })]);
+  const { notebookId, runtimeId } = kernels[0] as { notebookId: string; runtimeId: string };
+  const sessionId = `host-${notebookId}`;
+  expect(browser.messages.find(({ op }) => op === "kernel-ready")?.data).toMatchObject({ runtime_id: runtimeId });
 
-  // Refuse discovery temporarily: the observer must not fall back to the browser ID.
+  // Refuse the host record temporarily: the observer must wait, not guess.
   let refuseLookup = true;
   const streams: string[] = [];
   const observerIo = {
     ...fixture.io,
-    getJson: (...args: Parameters<typeof fixture.io.getJson>) =>
-      refuseLookup && new URL(args[0]).pathname === "/api/sessions" ? Promise.resolve(undefined) : fixture.io.getJson(...args),
     stream: (...args: Parameters<typeof fixture.io.stream>) => {
       streams.push(args[0]);
       return fixture.io.stream(...args);
     },
   };
   const observer = new ExecutionWaveObserver({
-    target: { url, path: file, sessionId, pairSessionId: sessions[0]!.pairSessionId }, io: observerIo, retryMs: 100,
+    target: { url, path: file, sessionId, notebookId, runtimeId }, io: observerIo, retryMs: 100,
+    findHost: async (hostUrl) => refuseLookup ? undefined : fixture.findHost(hostUrl),
   });
   onTestFinished(() => observer.stop());
   observer.start();
@@ -549,26 +559,20 @@ test.skipIf(!live)("Pi saves and explicitly runs in the browser-owned lazy kerne
   refuseLookup = false;
   await until(() => observer.snapshot().connection === "connected");
   expect(streams.length).toBeGreaterThan(0);
-  for (const stream of streams) {
-    const id = new URL(stream).searchParams.get("session_id");
-    expect(id).toBeTruthy();
-    expect(id).not.toBe(sessionId);
-    expect(id).not.toBe(sessions[0]!.pairSessionId);
-  }
+  for (const stream of streams) expect(stream).toContain(`/notebooks/${notebookId}/events`);
 
   const watcher = fixture.watch();
-  const { attachment: target, notebook } = await fixture.follow(file, sessionId);
+  const { attachment: target, notebook } = await fixture.follow(file);
   const [seed, view, expensive] = notebook.ordered();
-  const browserTarget = { url, sessionId };
-  await runCells(browserTarget, [{ id: seed!.id, code: seed!.code }]);
+  await runCells({ url, notebookId }, [{ id: seed!.id }], undefined, fixture.findHost);
   await until(() => scalarResult(seed!.output) === "0" && seed!.status === "idle");
   // This value exists only in the browser's running kernel, not in the notebook source.
-  expect(await runScratch(browserTarget, "shared_state.append(41)", undefined, () => {},
+  expect(await scratchOn(fixture)(target, "shared_state.append(41)", () => {},
     AbortSignal.any([fixture.signal, AbortSignal.timeout(10_000)]))).toMatchObject({ success: true });
 
   const code = "view_probe = shared_state.pop() + 1\nview_probe";
   const editor = new EditCellService({
-    target, notebook, timeoutMs: 30_000,
+    target, notebook, timeoutMs: 30_000, execute: scratchOn(fixture),
     isCurrent: () => watcher.followed().some((f) => f.notebook === notebook && f.attachment.path === file && f.attachment.sessionId === sessionId && f.connection === "connected"),
     // A receipt may race the watcher. Only accept the actual stream event, never patch the local cell.
     reconcile: () => vi.waitFor(() => expect(view!.code).toBe(code), { timeout: 5000 }),
@@ -599,11 +603,11 @@ test.skipIf(!live)("Pi saves and explicitly runs in the browser-owned lazy kerne
   await until(() => observer.snapshot().connection === "connected");
   await watcher.stop();
   watcher.start();
-  await fixture.follow(file, sessionId);
+  await fixture.follow(file);
   observer.stop();
   const nextCode = "view_probe = 43\nview_probe";
   const sinceRestart = browser.messages.length;
-  await fixture.runPair(sessionId, `import marimo._code_mode as cm
+  await fixture.runPair(file, `import marimo._code_mode as cm
 async with cm.get_context() as ctx:
     _previous = ctx.cells[${JSON.stringify(view!.id)}].code
     ctx.edit_cell(${JSON.stringify(view!.id)}, code=${JSON.stringify(nextCode)})
@@ -614,7 +618,7 @@ async with cm.get_context() as ctx:
       source: "code-mode", changes: expect.arrayContaining([{ type: "set-code", cellId: view!.id, code: nextCode }]),
     }) }),
   })), { timeout: 10_000 });
-  await fixture.runPair(sessionId, `import marimo._code_mode as cm
+  await fixture.runPair(file, `import marimo._code_mode as cm
 async with cm.get_context() as ctx:
     ctx.run_cell(${JSON.stringify(view!.id)})
 `);
@@ -622,10 +626,11 @@ async with cm.get_context() as ctx:
     op: "cell-op", data: expect.objectContaining({ cell_id: view!.id,
       output: expect.objectContaining({ channel: "output", data: expect.stringContaining(">43</pre>") }) }),
   })), { timeout: 10_000 });
-  expect(await fixture.io.getJson(`${url}/api/kernel/status`, await kernelHeaders(browserTarget), 2000)).toEqual({ state: "idle" });
+  const status = await fetch(`${url}/api/kernel/status`, { headers: await kernelHeaders({ url, sessionId: "browser-owner" }), signal: fixture.signal });
+  expect(await status.json()).toEqual({ state: "idle" });
   expect(expensive!.lastRunMs).toBeUndefined();
   expect(existsSync(sentinel)).toBe(false);
   expect(browser.connected).toBe(true);
   expect(browser.messages.filter(({ op }) => op === "kernel-ready" || op === "reconnected").map(({ op }) => op)).toEqual(["kernel-ready"]);
-  expect(await fixture.sessions()).toEqual(sessions);
+  expect(await fixture.kernels()).toEqual(kernels);
 }, 120_000);

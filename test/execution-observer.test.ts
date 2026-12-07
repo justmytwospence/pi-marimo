@@ -3,10 +3,9 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ExecutionWaveObserver, type WaveSnapshot } from "../src/core/execution-observer.js";
 import type { Cancellable, Io, StreamEnd } from "../src/core/io.js";
 import { SseParser } from "../src/core/sse.js";
+import { frame, hostRecord, marimo, snapshot } from "./host-frames.js";
 
-const target = { url: "http://example.invalid:2799", path: "/tmp/notebook.py", sessionId: "selected-session" };
-const registry = { [target.sessionId]: { path: target.path } };
-const stable = "sess-selected";
+const target = { url: "http://example.invalid:2799", path: "/tmp/notebook.py", sessionId: "host-nb-x", notebookId: "nb-x", runtimeId: "rt-x" };
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -16,10 +15,8 @@ function deferred<T>() {
 }
 
 class FakeIo implements Io {
-  registryEntries = vi.fn(async () => { throw new Error("No discovery allowed"); });
-  getJson = vi.fn(async (_url: string, _headers: Record<string, string>, _timeout: number): Promise<unknown> => registry);
-  postJson = vi.fn(async () => { throw new Error("No kernel mutations allowed"); });
   realpath = vi.fn(async (path: string) => path);
+  readonly opened = new Set<object>();
   streams: Array<ReturnType<typeof deferred<StreamEnd>> & { url: string; headers: Record<string, string>; send: (text: string) => void; cancel: ReturnType<typeof vi.fn> }> = [];
   stream = vi.fn((url: string, headers: Record<string, string>, send: (text: string) => void): Cancellable<StreamEnd> => {
     const result = deferred<StreamEnd>();
@@ -33,7 +30,14 @@ class FakeIo implements Io {
     return { done: result.done, cancel: () => { clearTimeout(timer); result.resolve(); } };
   });
   send(op: string, data: unknown = {}, index = this.streams.length - 1) {
-    this.streams[index]!.send(`data: ${JSON.stringify({ op, data })}\n\n`);
+    // The host stream's snapshot ends with `ready`, which is where a kernel-ready comes from.
+    const ready = data as { cell_ids?: string[]; runtime_id?: string };
+    const stream = this.streams[index]!;
+    const open = () => snapshot({ notebookId: target.notebookId, runtimeId: ready.runtime_id ?? target.runtimeId, cells: (ready.cell_ids ?? []).map(id => ({ id })) });
+    if (op === "kernel-ready") { this.opened.add(stream); stream.send(open()); return; }
+    // Live events follow the snapshot; a test that sends one first gets the usual empty snapshot.
+    if (!this.opened.has(stream)) { this.opened.add(stream); stream.send(snapshot({ notebookId: target.notebookId, runtimeId: target.runtimeId, cells: [] })); }
+    stream.send(marimo(op, data as Record<string, unknown>));
   }
   cell(id: string, status?: string, extra: Record<string, unknown> = {}) {
     this.send("cell-op", { cell_id: id, status, ...extra });
@@ -49,7 +53,7 @@ function setup(options: Partial<ConstructorParameters<typeof ExecutionWaveObserv
   const io = new FakeIo();
   const changes: WaveSnapshot[] = [];
   let id = 0;
-  const observer = new ExecutionWaveObserver({ target, io, token: "", now: Date.now, id: () => `wave-${++id}`, onChange: snapshot => changes.push(snapshot), ...options });
+  const observer = new ExecutionWaveObserver({ target, io, findHost: async () => hostRecord(target.url), now: Date.now, id: () => `wave-${++id}`, onChange: snapshot => changes.push(snapshot), ...options });
   observers.push(observer);
   return { io, observer, changes, wave: () => observer.snapshot().wave! };
 }
@@ -76,10 +80,10 @@ describe("execution wave observation", () => {
     expect(wave().errors).toHaveLength(32);
     expect(wave().errors.every(error => error.length <= 642)).toBe(true);
   });
-  test("construction is inert; start is idempotent and uses only the exact read-only kiosk target", async () => {
+  test("construction is inert; start is idempotent and uses only the exact read-only notebook stream", async () => {
     const captured = { ...target };
-    const { io, observer } = setup({ target: captured, token: "test-token" });
-    captured.sessionId = "another-session";
+    const { io, observer } = setup({ target: captured });
+    captured.notebookId = "another-notebook";
     expect(observer.snapshot()).toEqual({ connection: "stopped" });
     expect(io.stream).not.toHaveBeenCalled();
     expect(io.sleep).not.toHaveBeenCalled();
@@ -89,32 +93,28 @@ describe("execution wave observation", () => {
     await tick();
     expect(io.stream).toHaveBeenCalledTimes(1);
     const request = io.streams[0]!;
-    const url = new URL(request.url);
-    expect(url.pathname).toBe("/sse");
-    const id = url.searchParams.get("session_id");
-    expect(id).toMatch(/^pi-marimo-observer-/u);
-    expect(id).not.toBe(target.sessionId);
-    expect(Object.fromEntries(url.searchParams)).toEqual({ session_id: id, file: target.path, kiosk: "true", access_token: "test-token" });
-    expect(request.headers.Accept).toBe("text/event-stream");
+    expect(request.url).toBe(`${hostRecord(target.url).url}/notebooks/nb-x/events`);
+    expect(request.headers).toEqual({ Accept: "text/event-stream", Authorization: "Bearer host-token" });
     expect(observer.snapshot().connection).toBe("connecting");
     io.send("kernel-ready");
     expect(observer.snapshot().connection).toBe("connected");
-    expect(io.registryEntries).not.toHaveBeenCalled();
-    expect(io.getJson).toHaveBeenCalledExactlyOnceWith(`${target.url}/api/sessions`, { Authorization: "Bearer test-token" }, 2000);
-    expect(io.postJson).not.toHaveBeenCalled();
   });
 
-  test("recorded kiosk run waits for scratch idle AND the live final completed-run", async () => {
+  test("recorded run waits for scratch idle AND the live final completed-run", async () => {
     const { io, observer, wave } = setup();
     observer.start();
     await tick();
-    const fixture = readFileSync(new URL("./fixtures/kiosk-run.sse", import.meta.url), "utf8");
-    const messages = new SseParser().push(fixture).map(event => JSON.parse(event.data));
+    const fixture = readFileSync(new URL("./fixtures/host-run.sse", import.meta.url), "utf8");
+    const events = new SseParser().push(fixture);
+    const live = events.findIndex(event => event.event === "marimo");
+    for (const event of events.slice(0, live)) io.streams[0]!.send(frame(event.event!, JSON.parse(event.data.replaceAll("rt-fixture", target.runtimeId).replaceAll("nb-fixture", target.notebookId))));
+    io.opened.add(io.streams[0]!);
+    const messages = events.slice(live).map(event => JSON.parse(event.data).marimo);
     const final = messages.findLastIndex(message => message.op === "completed-run");
-    const scratchIdle = messages.findLastIndex(message => message.op === "cell-op" && message.data.cell_id === "__scratch__" && message.data.status === "idle");
+    const scratchIdle = messages.findLastIndex(message => message.op === "cell-op" && message.cell_id === "__scratch__" && message.status === "idle");
     for (let i = 0; i < messages.length; i++) {
       const message = messages[i]!;
-      io.send(message.op, message.data);
+      io.send(message.op, message);
       if (i < final && observer.snapshot().wave) expect(wave().endedAt).toBeUndefined();
       if (i === scratchIdle - 1) expect(wave().busyCells).toEqual(["__scratch__"]);
       if (i === scratchIdle) expect(wave().busyCells).toEqual([]);
@@ -344,7 +344,7 @@ describe("execution wave observation", () => {
     snapshot.wave!.id = "mutated";
     snapshot.wave!.busyCells.push("bad");
     expect(wave()).toMatchObject({ id: "wave-1", state: "running", busyCells: ["a"], errors: [], blocked: [] });
-    expect(observer.snapshot().connection).toBe("connecting");
+    expect(observer.snapshot().connection).toBe("connected");
     io.cell("a", "idle");
     expect(() => io.end()).not.toThrow();
     expect(wave().state).toBe("succeeded");
@@ -448,7 +448,7 @@ describe("stream uncertainty and lifetime", () => {
     io.streams[0]!.send(": keepalive\n\n");
     await tick(15_000);
     expect(io.streams[0]!.cancel).toHaveBeenCalledTimes(1);
-    expect(observer.snapshot()).toMatchObject({ connection: "reconnecting", reason: "Notebook observation timed out waiting for kernel readiness." });
+    expect(observer.snapshot()).toMatchObject({ connection: "reconnecting", reason: "Notebook observation timed out waiting for the notebook's snapshot." });
     await tick(1000);
     expect(io.streams).toHaveLength(2);
     io.streams[1]!.send(": keepalive\n\n");
@@ -461,7 +461,7 @@ describe("stream uncertainty and lifetime", () => {
     expect(io.streams[1]!.cancel).toHaveBeenCalledTimes(1);
   });
 
-  test("stop is idempotent, closes kiosk only, and cancels retry/grace timers", async () => {
+  test("stop is idempotent, closes its stream only, and cancels retry/grace timers", async () => {
     const { io, observer, wave } = setup();
     observer.start();
     await tick();
@@ -474,7 +474,6 @@ describe("stream uncertainty and lifetime", () => {
     expect(io.streams).toHaveLength(1);
     expect(wave().state).toBe("running");
     expect(observer.snapshot().connection).toBe("stopped");
-    expect(io.postJson).not.toHaveBeenCalled();
   });
 
   test("stop while waiting for a reconnect cancels the pending retry", async () => {
@@ -514,7 +513,7 @@ describe("stream uncertainty and lifetime", () => {
     expect(wave().state).toBe("unknown");
   });
 
-  test("HTTP refusal, explicit stream close, and synchronous stream failure stay bounded", async () => {
+  test("HTTP refusal, a stream that ends, and synchronous stream failure stay bounded", async () => {
     const { io, observer, wave } = setup({ seedBusyCells: ["a"], graceMs: 2500, retryMs: 1000 });
     io.stream.mockImplementationOnce(() => { throw new Error("cannot open"); });
     observer.start();
@@ -523,7 +522,7 @@ describe("stream uncertainty and lifetime", () => {
     await tick(1000);
     io.streams[0]!.resolve({ ok: false, status: 403 });
     await tick(1000);
-    io.streams[1]!.send('event: close\ndata: {"code":1000,"reason":"session replaced"}\n\n');
+    io.streams[1]!.resolve({ ok: true });
     await tick(500);
     expect(wave().state).toBe("unknown");
     expect(observer.snapshot().connection).toBe("stopped");
@@ -532,113 +531,71 @@ describe("stream uncertainty and lifetime", () => {
 });
 
 describe("safe observer attachment", () => {
-  test.each([
-    ["duplicate holders", { ...registry, older: { path: target.path } }, "multiple kernels"],
-    ["changed routing ID", { replacement: { path: target.path } }, "lookup unavailable or target changed"],
-    ["unavailable lookup", undefined, "lookup unavailable or target changed"],
-  ] as const)("refuses %s without opening a stream", async (_case, body, reason) => {
-    const { io, observer, wave } = setup({ seedBusyCells: ["a"], graceMs: 2500 });
-    io.getJson.mockResolvedValue(body);
+  test("refuses a server without a host record, without opening a stream", async () => {
+    const { io, observer, wave } = setup({ seedBusyCells: ["a"], graceMs: 2500, findHost: async () => undefined });
     observer.start();
     await tick();
     expect(io.stream).not.toHaveBeenCalled();
-    expect(observer.snapshot()).toMatchObject({ connection: "reconnecting", reason: expect.stringContaining(reason) });
+    expect(observer.snapshot()).toMatchObject({ connection: "reconnecting", reason: expect.stringContaining("No marimo host record") });
     expect(wave().state).toBe("reconnecting");
     await tick(2500);
     expect(wave().state).toBe("unknown");
     expect(io.stream).not.toHaveBeenCalled();
   });
 
-  test("a rejected async lookup never uses an editor ID; retry recovers with verified own-ID replay", async () => {
-    const { io, observer } = setup({ target: { ...target, pairSessionId: stable }, graceMs: 2500 });
-    const lookup = deferred<unknown>();
-    io.getJson.mockReturnValueOnce(lookup.done).mockResolvedValue({ [target.sessionId]: { path: target.path, session_id: stable } });
+  test("a failed host lookup is retried and recovers", async () => {
+    const findHost = vi.fn(async () => hostRecord(target.url)).mockRejectedValueOnce(new Error("private token"));
+    const { io, observer } = setup({ graceMs: 2500, findHost });
     observer.start();
-    expect(io.stream).not.toHaveBeenCalled();
-    lookup.reject(new Error("private token"));
     await tick();
     expect(io.stream).not.toHaveBeenCalled();
-    expect(observer.snapshot().reason).toContain("lookup unavailable");
     expect(observer.snapshot().reason).not.toContain("private token");
     await tick(1000);
-    const id = new URL(io.streams[0]!.url).searchParams.get("session_id");
-    expect(id).toMatch(/^pi-marimo-observer-/u);
-    expect(id).not.toBe(target.sessionId);
-    expect(id).not.toBe(stable);
-    expect(observer.snapshot().reason).toContain("lookup unavailable");
-    io.send("kernel-ready", { stable_session_id: stable });
+    expect(io.streams).toHaveLength(1);
+    io.send("kernel-ready");
     expect(observer.snapshot()).toEqual({ connection: "connected" });
     await tick(2500);
     expect(observer.snapshot()).toEqual({ connection: "connected" });
   });
 
   test.each([false, true])("lookup completion after stop is inert (reject=%s)", async reject => {
-    const { io, observer, changes } = setup();
-    const lookup = deferred<unknown>();
-    io.getJson.mockReturnValueOnce(lookup.done);
+    const lookup = deferred<ReturnType<typeof hostRecord>>();
+    const { io, observer, changes } = setup({ findHost: () => lookup.done });
     observer.start();
-    expect(io.getJson).toHaveBeenCalledTimes(1);
     observer.stop();
     const count = changes.length;
     if (reject) lookup.reject(new Error("late lookup failure"));
-    else lookup.resolve(registry);
+    else lookup.resolve(hostRecord(target.url));
     await tick(60_000);
     expect(io.stream).not.toHaveBeenCalled();
     expect(changes).toHaveLength(count);
     expect(observer.snapshot()).toEqual({ connection: "stopped" });
   });
 
-  test.each([undefined, "", "sess-replacement"])("pins a stable ID learned from legacy readiness when the registry later reports %j", async replacement => {
-    const { io, observer, wave } = setup({ graceMs: 2500 });
-    observer.start();
-    await tick();
-    io.send("kernel-ready", { stable_session_id: stable });
-    io.cell("a", "running");
-    io.getJson.mockResolvedValue({ [target.sessionId]: { path: target.path, session_id: replacement } });
-    io.streams[0]!.resolve({ ok: true });
-    await tick(1000);
-    expect(io.streams).toHaveLength(1);
-    expect(observer.snapshot()).toMatchObject({ connection: "reconnecting", reason: expect.stringContaining("lookup unavailable") });
-    // Even a fresh claim for A cannot let replacement B's replay complete A's wave.
-    io.getJson.mockResolvedValue({ [target.sessionId]: { path: target.path, session_id: stable } });
-    await tick(1000);
-    expect(io.streams).toHaveLength(2);
-    io.send("kernel-ready", { stable_session_id: "sess-replacement" });
-    io.cell("a", "running");
-    io.cell("a", "idle");
-    io.end();
-    await tick(500);
-    expect(wave()).toMatchObject({ state: "unknown", busyCells: ["a"] });
-    expect(io.streams[1]!.cancel).toHaveBeenCalledTimes(1);
-  });
-
-  test("a legacy observer does not pin a registry claim that never passes readiness", async () => {
-    const { io, observer } = setup();
-    io.getJson.mockResolvedValueOnce({ [target.sessionId]: { path: target.path, session_id: "unverified" } })
-      .mockResolvedValue({ [target.sessionId]: { path: target.path, session_id: stable } });
-    observer.start();
-    await tick();
-    io.send("kernel-ready", { stable_session_id: stable });
-    await tick(1000);
-    expect(io.streams).toHaveLength(2);
-    io.send("kernel-ready", { stable_session_id: stable });
-    expect(observer.snapshot()).toEqual({ connection: "connected" });
-  });
-
   test("another kernel's replay never completes a seeded wave", async () => {
     const { io, observer, wave } = setup({ seedBusyCells: ["a"], graceMs: 2500 });
-    // Even without a captured stable ID, a modern registry supplies the expected stream identity.
-    io.getJson.mockResolvedValueOnce({ [target.sessionId]: { path: target.path, session_id: stable } }).mockResolvedValue(undefined);
     observer.start();
     await tick();
-    io.cell("a", "idle");
-    io.end("before-ready");
-    io.send("kernel-ready", { stable_session_id: "sess-other" });
+    io.send("kernel-ready", { runtime_id: "rt-other" });
     io.cell("a", "idle");
     io.end("after-ready");
     await tick();
     expect(io.streams[0]!.cancel).toHaveBeenCalledTimes(1);
     expect(observer.snapshot()).toMatchObject({ reason: "Notebook kernel changed before observation connected.", wave: { state: "reconnecting", busyCells: ["a"] } });
+    await tick(2500);
+    expect(wave().state).toBe("unknown");
+  });
+
+  test("a kernel that restarts under the observer ends the observation without completing the wave", async () => {
+    const { io, observer, wave } = setup({ graceMs: 2500 });
+    observer.start();
+    await tick();
+    io.send("kernel-ready");
+    io.cell("a", "running");
+    io.streams[0]!.send(frame("runtime", { runtime: { id: target.runtimeId, notebook_id: target.notebookId, state: { status: "stopping" } } }));
+    await tick();
+    expect(io.streams[0]!.cancel).toHaveBeenCalledTimes(1);
+    expect(observer.snapshot()).toMatchObject({ connection: "reconnecting", wave: { state: "reconnecting" } });
     await tick(2500);
     expect(wave().state).toBe("unknown");
   });
