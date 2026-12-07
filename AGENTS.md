@@ -13,7 +13,7 @@ Pi package for live marimo notebooks (npm: `pi-marimo`, repo `justmytwospence/pi
 
 ## Browser-free pairing
 
-With pi-marimo active, open an existing notebook via `/marimo edit <file>`: it reuses a running server or starts one, starts its kernel through marimo's host API and opens the Pi view without a browser. Discover and reuse the server before starting another, especially for the testing notebook with its `uvx --with ...` dependencies. A marimo-pair `execute-code.sh --url URL --file FILE` call to a waiting server also makes pi-marimo attach without a browser; use the exact notebook file when multiple are available. The pinned marimo-pair skill's instruction to wait for a browser applies only without pi-marimo's kernel start. Suggest a browser only if headless attachment fails, never as a prerequisite.
+With pi-marimo active, the agent opens a notebook by passing its path to `marimo_execute` or `marimo_cells` (a `marimo_cells` apply of only creates on a new path creates it); the user can use `/marimo edit <file>`, which also opens the Pi view. Either way Pi reuses a running server or starts one with the notebook's project marimo, and starts its kernel through marimo's host API without a browser. Discover and reuse the server before starting another, especially for the testing notebook with its `uvx --with ...` dependencies. A marimo-pair `execute-code.sh --url URL --file FILE` call to a waiting server also makes pi-marimo attach without a browser; use the exact notebook file when multiple are available. The pinned marimo-pair skill's instruction to wait for a browser applies only without pi-marimo's kernel start. Suggest a browser only if headless attachment fails, never as a prerequisite.
 
 ## Contract copies
 

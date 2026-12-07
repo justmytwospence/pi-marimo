@@ -433,7 +433,7 @@ export class ExecutionSession {
     } else matches = connected.filter(f => f.engaged);
     if (matches.length === 1) return matches[0]!;
     const candidates = (matches.length ? matches : connected).map(f => `${f.canonicalPath ?? f.attachment.path} (${f.attachment.url})`).join("\n");
-    throw new Error(`${matches.length > 1 ? "Ambiguous notebook; select a full path and, if needed, url." : "No matching engaged, connected notebook. Follow a notebook first; this tool does not start a server."}${candidates ? `\nCandidates:\n${candidates}` : ""}`);
+    throw new Error(`${matches.length > 1 ? "Ambiguous notebook; select a full path and, if needed, url." : "No matching engaged, connected notebook. Pass notebook as the notebook file's path (absolute, or relative to the working directory): Pi opens it, starting a server if none serves it."}${candidates ? `\nCandidates:\n${candidates}` : ""}`);
   }
 
   private assertNotBusy(f: Followed): void {
@@ -557,11 +557,12 @@ export class ExecutionSession {
 /** Factory-safe: registration only. ExecutionSession.start initializes the process host. */
 export function registerExecutionTools(pi: Pick<ExtensionAPI, "registerTool">, session: ExecutionSession, guardNativeCall?: (id: string, params: ExecuteParams, signal?: AbortSignal) => ((target: ExecutionTarget) => boolean) | undefined): void {
   const selector = {
-    notebook: Type.Optional(Type.String({ description: "Followed notebook's canonical/full path or unambiguous filename" })),
+    notebook: Type.Optional(Type.String({ description: "Notebook path (or unambiguous file name of a followed one). A notebook not followed yet is opened first: a waiting server gets its kernel, else Pi starts a server with the project's marimo" })),
     url: Type.Optional(Type.String({ description: "Server URL to disambiguate the same notebook on different servers" })),
   };
   const guidelines = [
-    "Use marimo_execute, not the marimo-pair skill's execute-code.sh or `marimo pair execute` in bash, to run Python in a followed notebook; the skill's workflow (code mode, help(cm) first) otherwise applies unchanged.",
+    "Use marimo_execute, not the marimo-pair skill's execute-code.sh or `marimo pair execute` in bash, to run Python in a notebook; the skill's workflow (code mode, help(cm) first) otherwise applies unchanged.",
+    "To open a notebook, pass its file path as notebook to marimo_execute or marimo_cells: Pi starts its kernel, and a server with the project's marimo if none runs. Do not start marimo edit yourself or wait for a browser. To create a notebook, call marimo_cells apply with the new .py path and only create changes.",
     "marimo_execute supervises the official marimo pair execute CLI; it is transport, not a new notebook editing API. Follow the marimo-pair workflow and use marimo._code_mode for durable notebook changes, never direct .py edits.",
     "The dedicated first inspection is import marimo._code_mode as cm; help(cm). Run that by itself before other code-mode work.",
     "Never poll a busy kernel with Python or queue inspection behind a fit. Use marimo_watch to subscribe and marimo_execution to read results or unsubscribe. Yield/abort and unsubscribe do not interrupt Python. Never automatically retry an unknown outcome.",
@@ -569,7 +570,7 @@ export function registerExecutionTools(pi: Pick<ExtensionAPI, "registerTool">, s
   ];
   pi.registerTool({
     ...executionToolRenderers("execute"),
-    name: "marimo_execute", label: "Execute Python", description: "Run Python in a followed marimo notebook's kernel through the official marimo CLI (marimo pair execute): the same scratchpad and code mode as the marimo-pair skill's execute-code.sh, which it replaces while pi-marimo is active. Pass notebook (path or file name) unless you already worked in exactly one. Waits up to 30 s for the result (yield_ms, at most 120000; it stops waiting early when the user sends a message), then returns a supervised execution handle. A subscribed handle reports back before your next step if the run failed or printed something new, otherwise when you finish your turn.",
+    name: "marimo_execute", label: "Execute Python", description: "Run Python in a marimo notebook's kernel through the official marimo CLI (marimo pair execute): the same scratchpad and code mode as the marimo-pair skill's execute-code.sh, which it replaces while pi-marimo is active. Pass notebook (path or file name) unless you already worked in exactly one; a notebook file that is not open yet is opened for you, with no browser and no server of your own needed. Waits up to 30 s for the result (yield_ms, at most 120000; it stops waiting early when the user sends a message), then returns a supervised execution handle. A subscribed handle reports back before your next step if the run failed or printed something new, otherwise when you finish your turn.",
     promptGuidelines: guidelines,
     parameters: Type.Object({ ...selector, code: Type.String({ minLength: 1 }), label: Type.Optional(Type.String()), subscribe: Type.Optional(Type.Boolean()), yield_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_YIELD_MS, description: "Milliseconds to wait for the result before returning a background handle (default 30000). 0 starts it in the background at once." })) }),
     execute: (id, params, signal) => session.execute(params, signal, guardNativeCall?.(id, params, signal)),

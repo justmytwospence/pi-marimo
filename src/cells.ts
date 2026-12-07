@@ -279,7 +279,7 @@ export class CellOperations {
 /** Factory-safe: the native execution tool must be registered first. */
 export function registerCellOperations(pi: Pick<ExtensionAPI, "registerTool">, operations: CellOperations): void {
   const selector = {
-    notebook: Type.Optional(Type.String({ description: "Followed notebook's canonical/full path or unambiguous filename" })),
+    notebook: Type.Optional(Type.String({ description: "Notebook path (or unambiguous file name of a followed one). A notebook not followed yet is opened first, starting a server if needed; a missing .py path is created as a new notebook when the call is an apply of only creates" })),
     url: Type.Optional(Type.String({ description: "Server URL to disambiguate the same notebook on different servers" })),
   };
   const refs = () => Type.Array(Type.String({ minLength: 1 }), { maxItems: MAX_CELLS });

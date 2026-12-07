@@ -77,7 +77,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { NOTEBOOK_TEMPLATE, findNotebookFiles, ownServers, serverCommand } from "./servers.ts";
+import { NOTEBOOK_TEMPLATE, checkMarimoVersion, findNotebookFiles, ownServers, serverCommand } from "./servers.ts";
 import { Type } from "typebox";
 
 const ENTRY = "pi-marimo";
@@ -128,7 +128,7 @@ export const DEFAULT_CONFIG = {
   /** Attach to host-capable notebooks (marimo main) as a pair agent, and turn their agent messages into prompts. */
   pair: { inbox: true },
   server: {
-    /** How /marimo edit and /marimo new start marimo; [] picks `uv run marimo` when the cwd has uv.lock, else `marimo`. */
+    /** How Pi starts marimo; [] picks the notebook's project marimo (nearest uv.lock, else .venv), else `marimo` on the PATH. */
     command: [] as string[],
   },
 };
@@ -227,10 +227,10 @@ export function clearsAgentChanges(event: { messageType?: string; message?: { cu
 }
 
 /** Execute with the explicit CLI prefix, the server's original project, then normal server-command defaults. */
-export function executionCommand(config: Pick<Config, "execution" | "server">, cwd: string, server?: { command?: string[]; cwd?: string }): { command: string[]; cwd: string } {
+export function executionCommand(config: Pick<Config, "execution" | "server">, cwd: string, server?: { command?: string[]; cwd?: string }, notebookDir = cwd): { command: string[]; cwd: string } {
   if (config.execution.command.length) return { command: [...config.execution.command], cwd };
   if (server?.command?.length) return { command: [...server.command], cwd: server.cwd ?? cwd };
-  return { command: serverCommand(config.server.command, cwd), cwd };
+  return { command: serverCommand(config.server.command, notebookDir, undefined, cwd), cwd };
 }
 
 export default function piMarimo(pi: ExtensionAPI): void {
@@ -387,7 +387,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
   };
   const executions = new ExecutionSession(pi, {
     followed: () => watcher?.followed() ?? [],
-    command: (f, settings, cwd) => executionCommand({ execution: settings.execution, server: config.server }, cwd, ownServers().find(f.attachment.url)),
+    command: (f, settings, cwd) => executionCommand({ execution: settings.execution, server: config.server }, cwd, ownServers().find(f.attachment.url), dirname(f.canonicalPath ?? f.attachment.path)),
     // The official CLI uses the already selected session; do not create/retry a mutation on another kernel.
     acquireTarget: async (f) => ({ url: f.attachment.url, sessionId: f.attachment.sessionId, notebookId: f.attachment.notebookId, runtimeId: f.attachment.runtimeId }),
     engage: engageExecution,
@@ -686,13 +686,14 @@ export default function piMarimo(pi: ExtensionAPI): void {
     }
   };
   /**
-   * `/marimo edit` and `/marimo new`: follow the file wherever it is, and open it in the view. A
-   * session already holding it is followed; a server waiting for it is opened without a browser;
-   * else Pi starts one (servers.ts).
+   * Follows a notebook file wherever it is, without the view or a browser: a session already holding
+   * it is followed; a server waiting for it gets its kernel started; else Pi starts a server with the
+   * notebook's project marimo (servers.ts). Resolves to the followed notebook, or to none when its
+   * server runs but Pi cannot follow it yet; throws when it cannot get that far.
    */
-  const openFile = async (abs: string, ctx: ExtensionContext): Promise<void> => {
-    if (!watcher) return;
-    if (watcher.mode.kind === "off") { ctx.ui.notify("marimo: following is off; /marimo auto turns it back on", "warning"); return; }
+  const openNotebook = async (abs: string, cwd: string, notify: (text: string) => void): Promise<{ followed?: Followed; url?: string }> => {
+    if (!watcher) throw new Error("Notebook watcher is unavailable");
+    if (watcher.mode.kind === "off") throw new Error("following is off; /marimo auto turns it back on");
     const real = await realpath(abs).catch(() => abs);
     watcher.include([real]);
     watcher.engage([real]);
@@ -710,33 +711,42 @@ export default function piMarimo(pi: ExtensionAPI): void {
     };
     let f = await follow(1);
     let url = f?.attachment.url;
-    try {
-      if (!f) {
-        const waiting = watcher.waiting().find((w) => w.canonicalPath === real || w.path === abs);
-        if (waiting) {
-          url = waiting.url;
-          await attachWaiting(waiting);
-        } else {
-          let server = ownServers().byFile(abs);
-          if (!server) {
-            const command = serverCommand(config.server.command, ctx.cwd);
-            ctx.ui.notify(`marimo: starting ${basename(abs)} (${command.join(" ")})…`, "info");
-            server = await ownServers().start({ command, file: abs, cwd: ctx.cwd });
-          }
-          url = server.url;
-          // marimo announces the new server's notebook when the catalog reconnects.
-          let started: Waiting | undefined;
-          for (const end = Date.now() + 15_000; !started && Date.now() < end && watcher;) {
-            watcher.refresh();
-            await watcher.settle(3000);
-            started = watcher.waiting().find((w) => w.canonicalPath === real || w.path === abs);
-            if (!started) await new Promise((r) => setTimeout(r, 300));
-          }
-          if (!started) throw new Error(`marimo started ${basename(abs)} at ${server.url}, but its notebook did not appear`);
-          await attachWaiting(started);
+    if (!f) {
+      const waiting = watcher.waiting().find((w) => w.canonicalPath === real || w.path === abs);
+      if (waiting) {
+        url = waiting.url;
+        await attachWaiting(waiting);
+      } else {
+        let server = ownServers().byFile(abs);
+        if (!server) {
+          const command = serverCommand(config.server.command, dirname(abs), undefined, cwd);
+          await checkMarimoVersion(command, cwd);
+          notify(`marimo: starting ${basename(abs)} (${command.join(" ")})…`);
+          server = await ownServers().start({ command, file: abs, cwd });
         }
-        f = await follow(10);
+        url = server.url;
+        // marimo announces the new server's notebook when the catalog reconnects.
+        let started: Waiting | undefined;
+        for (const end = Date.now() + 15_000; !started && Date.now() < end && watcher;) {
+          watcher.refresh();
+          await watcher.settle(3000);
+          started = watcher.waiting().find((w) => w.canonicalPath === real || w.path === abs);
+          if (!started) await new Promise((r) => setTimeout(r, 300));
+        }
+        if (!started) throw new Error(`marimo started ${basename(abs)} at ${server.url}, but its notebook did not appear`);
+        await attachWaiting(started);
       }
+      f = await follow(10);
+    }
+    return { ...(f ? { followed: f } : {}), ...(url ? { url } : {}) };
+  };
+  /** `/marimo edit` and `/marimo new`: follow the file wherever it is (openNotebook), and open it in the view. */
+  const openFile = async (abs: string, ctx: ExtensionContext): Promise<void> => {
+    if (!watcher) return;
+    let f: Followed | undefined;
+    let url: string | undefined;
+    try {
+      ({ followed: f, url } = await openNotebook(abs, ctx.cwd, (text) => ctx.ui.notify(text, "info")));
     } catch (e) {
       ctx.ui.notify(`marimo: ${e instanceof Error ? e.message : String(e)}`, "warning");
       return;
@@ -1011,6 +1021,46 @@ export default function piMarimo(pi: ExtensionAPI): void {
     messages.push({ role: "custom", customType: "pi-marimo-compaction-facts", content: facts, display: false, timestamp: Date.now() });
   });
 
+  /**
+   * marimo_execute and marimo_cells take a notebook path: one not followed yet is opened before the
+   * tool runs (a waiting server gets its kernel, else Pi starts one), as `/marimo edit` would. A
+   * missing .py file is created only by a marimo_cells apply of nothing but creates. Returns why the
+   * call is blocked, if it is.
+   */
+  const openForTool = async (toolName: string, input: unknown, cwd: string): Promise<string | undefined> => {
+    const sel = (input ?? {}) as { notebook?: unknown; url?: unknown; action?: unknown; changes?: unknown };
+    const notebook = typeof sel.notebook === "string" ? sel.notebook.trim() : "";
+    const url = typeof sel.url === "string" && sel.url.trim() ? sel.url.trim() : undefined;
+    if (!notebook || !watcher || watcher.mode.kind === "off") return undefined;
+    if (toolName === "marimo_cells" && sel.action !== "inspect" && sel.action !== "apply") return undefined;
+    try {
+      executions.resolveNotebook({ notebook, ...(url ? { url } : {}) });
+      return undefined; // Followed already (or ambiguous: the tool says so).
+    } catch { /* not followed: open it */ }
+    const abs = resolve(cwd, notebook);
+    const bare = basename(notebook) === notebook;
+    const waiting = watcher.waiting().filter((w) => (!url || sameServer(url, w.url)) && (w.path === abs || w.canonicalPath === abs || (bare && basename(w.path) === notebook)));
+    if (waiting.length > 1) return `marimo: several servers wait for ${notebook} (${waiting.map((w) => `${w.path} at ${w.url}`).join(", ")}); pass its full path or url`;
+    try {
+      if (waiting.length === 1) {
+        await attachWaiting(waiting[0]!);
+        return undefined;
+      }
+      if (url) return undefined; // A named server with no such notebook: the tool reports it.
+      if (!existsSync(abs)) {
+        const changes = Array.isArray(sel.changes) ? sel.changes as Array<{ kind?: unknown }> : [];
+        const creates = toolName === "marimo_cells" && sel.action === "apply" && changes.length > 0 && changes.every((c) => c?.kind === "create");
+        if (!creates || !abs.endsWith(".py")) return `marimo: ${abs} does not exist. Pass the notebook's path; to make a new notebook, call marimo_cells apply with its .py path and only create changes.`;
+        mkdirSync(dirname(abs), { recursive: true });
+        writeFileSync(abs, NOTEBOOK_TEMPLATE, { flag: "wx" });
+      }
+      const { followed, url: at } = await openNotebook(abs, cwd, () => undefined);
+      return followed ? undefined : `marimo: ${basename(abs)} is running${at ? ` at ${at}` : ""}, but Pi could not follow it yet; try again shortly`;
+    } catch (e) {
+      return `marimo: could not open ${notebook}: ${e instanceof Error ? e.message : String(e)}`;
+    }
+  };
+
   // Native execution engages its selected notebook directly. Python and cell source are not shell commands.
   const shellTargets = (event: { toolName: string; input?: unknown }) =>
     event.toolName === "marimo_cells" || event.toolName === "marimo_execute" ? [] : pairTargets(JSON.stringify(event.input ?? {}));
@@ -1022,6 +1072,10 @@ export default function piMarimo(pi: ExtensionAPI): void {
   const cellOperationRoots = new Set<string>();
   pi.on("tool_call", async (event) => {
     if (event.toolName === "marimo_cells") cellOperationRoots.add(event.toolCallId.split("/")[0]!);
+    if (event.toolName === "marimo_execute" || event.toolName === "marimo_cells") {
+      const reason = ctxRef ? await openForTool(event.toolName, event.input, ctxRef.cwd) : undefined;
+      return reason ? { block: true, reason } : undefined;
+    }
     const targets = shellTargets(event);
     if (!targets.length || !watcher) return undefined;
     const owner = watcher;

@@ -1,11 +1,14 @@
 // index.ts with servers waiting for their notebook to be opened: the footer lines (an open
 // notebook's line unchanged, waiting ones `not open` and linked), and /marimo open.
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { setCapabilityOverrides } from "@earendil-works/pi-tui";
 import type { Io } from "../src/core/io.js";
 import { type FakeMarimo, FakeMarimo as Fake, delegatingIo } from "./fake-host.js";
 
-const host = vi.hoisted(() => ({ fake: undefined as unknown as FakeMarimo, spawned: [] as Array<[string, string[]]> }));
+const host = vi.hoisted(() => ({ fake: undefined as unknown as FakeMarimo, spawned: [] as Array<[string, string[]]>, version: "0.26.1" }));
 const A = "http://127.0.0.1:2718";
 const B = "http://127.0.0.1:2719";
 /** Two servers, each started on one notebook that nobody has opened. */
@@ -16,6 +19,7 @@ vi.mock("node:child_process", () => ({
     host.spawned.push([cmd, args]);
     return { on: () => ({ unref: () => undefined }), unref: () => undefined };
   },
+  execFile: (_cmd: string, _args: string[], _opts: unknown, done: (e: Error | null, out: string) => void) => done(null, host.version),
 }));
 vi.mock("../src/core/node-io.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../src/core/node-io.js")>(),
@@ -280,4 +284,47 @@ test("Enter on a `not open` row starts the notebook's kernel here; if it cannot,
   await failing.section().open(failing.section().pill(Date.now()).rows[0].key, {});
   expect(host.spawned).toEqual([[opener, [editor(A, "/w/0_first.py")]]]);
   await failing.fire("session_shutdown");
+});
+
+test("marimo_execute and marimo_cells open a notebook nobody has opened, by file name or path, before they run", async () => {
+  host.fake = servers();
+  const puts = serveRuntimes();
+  const x = setup();
+  await x.fire("session_start");
+  await until(() => x.live().length === 2);
+  expect(await x.fire("tool_call", { toolCallId: "t1", toolName: "marimo_execute", input: { notebook: "1_second.py", code: "print(1)" } })).toBeUndefined();
+  expect(puts).toEqual([`${B} nb-1`]);
+  expect(await x.fire("tool_call", { toolCallId: "t2", toolName: "marimo_cells", input: { action: "inspect", notebook: "/w/0_first.py" } })).toBeUndefined();
+  expect(puts).toEqual([`${B} nb-1`, `${A} nb-0`]);
+  // Followed now: a second call starts nothing, and nothing ever opened a browser.
+  await x.fire("tool_call", { toolCallId: "t3", toolName: "marimo_execute", input: { notebook: "1_second.py", code: "print(2)" } });
+  expect(puts).toHaveLength(2);
+  expect(host.spawned).toEqual([]);
+  await x.fire("session_shutdown");
+});
+
+test("a notebook path that does not exist is refused, unless marimo_cells creates its first cells", async () => {
+  host.fake = servers();
+  serveRuntimes();
+  const x = setup();
+  await x.fire("session_start");
+  await until(() => x.live().length === 2);
+  expect(await x.fire("tool_call", { toolCallId: "t1", toolName: "marimo_execute", input: { notebook: "/w/nope.py", code: "print(1)" } })).toMatchObject({ block: true, reason: expect.stringContaining("/w/nope.py does not exist") });
+  expect(await x.fire("tool_call", { toolCallId: "t2", toolName: "marimo_cells", input: { action: "apply", notebook: "/w/nope.py", changes: [{ kind: "edit", cell: "a", expectedHash: "0".repeat(64), code: "" }] } })).toMatchObject({ block: true });
+  expect(host.spawned).toEqual([]);
+
+  // A new notebook is written from the template, then started with the project's marimo, which is checked first.
+  const dir = mkdtempSync(join(tmpdir(), "pi-marimo-new-"));
+  const file = join(dir, "sub", "fresh.py");
+  host.version = "0.25.2";
+  try {
+    const blocked = await x.fire("tool_call", { toolCallId: "t3", toolName: "marimo_cells", input: { action: "apply", notebook: file, changes: [{ kind: "create", key: "a", code: "x = 1" }] } });
+    expect(blocked).toMatchObject({ block: true, reason: expect.stringContaining("is marimo 0.25.2, but pi-marimo needs 0.26 or later") });
+    expect(readFileSync(file, "utf8")).toContain("marimo.App(");
+    expect(host.spawned).toEqual([]);
+  } finally {
+    host.version = "0.26.1";
+    rmSync(dir, { recursive: true, force: true });
+    await x.fire("session_shutdown");
+  }
 });

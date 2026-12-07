@@ -19,6 +19,8 @@ Retention remains bounded at 16 KiB and 200 lines per stream. Output omitted fro
 
 `marimo_execute` waits up to 30 s for a result (`yield_ms`, range 0–120000) and subscribes by default; it stops waiting early when you press Esc or send a message. `yield_ms: 0` starts long work in the background at once. Short results return inline without a redundant wake-up. Long execution stays owned by pi-marimo after the tool returns or its wait is interrupted. `subscribe:false` disables continuation for that execution even in `all` mode. A busy kernel rejects additional native Python requests: use `marimo_watch` or the status tool instead of queueing an inspection behind a fit. Notebook selection must be unambiguous; the optional `url` distinguishes the same file on different servers.
 
+The agent can open notebooks on its own: `marimo_execute` and `marimo_cells` given the path of a notebook Pi does not follow yet open it first, as `/marimo edit` would. A server already waiting for it (one the agent started, say) gets its kernel; otherwise Pi starts a server. A path that does not exist is refused, except that a `marimo_cells` apply of only creates on a new `.py` path writes an empty notebook there first, like `/marimo new`. No browser is involved.
+
 | `completion.mode` | behavior |
 |---|---|
 | `subscribed` (default) | resume Pi for subscribed native executions and explicit watches; ordinary notebook exploration stays quiet |
@@ -33,4 +35,4 @@ Pi observes the same kernel as the browser through a separate consumer, not by t
 
 Passive watches require a real completion boundary, not merely a briefly idle cell list. Disconnects, session replacement, and missed completion events can make an outcome unknown; inspect the notebook before continuing in that case. Native CLI success confirms the Python request, not that every notebook cell it triggered succeeded; newly observed notebook errors are reported separately. Output tails are bounded and indicate truncation.
 
-The CLI command is selected from `execution.command`, then a Pi-owned server's remembered command and project directory, then `server.command` with its normal uv/PATH fallback. Source goes on stdin; authentication stays in the inherited environment. Unsupported CLI capabilities fail before submitting code; pi-marimo neither installs marimo nor falls back to a private execution API.
+The CLI command is selected from `execution.command`, then a Pi-owned server's remembered command and project directory, then `server.command` with its normal fallback: the marimo of the project around the notebook (the nearest `uv.lock`, else its `.venv`), else the one on the PATH. Source goes on stdin; authentication stays in the inherited environment. Unsupported CLI capabilities fail before submitting code; pi-marimo neither installs marimo nor falls back to a private execution API.

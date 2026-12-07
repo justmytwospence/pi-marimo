@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The agent can open notebooks itself: `marimo_execute` and `marimo_cells` given a notebook path Pi does not follow yet start its waiting server's kernel, or a server, before they run; a `marimo_cells` apply of only creates on a new `.py` path makes the notebook. Before, only `/marimo edit` and `/marimo new` could.
+- Pi starts a notebook with its project's marimo: the nearest `uv.lock` or `.venv` above the notebook, not only a `uv.lock` in Pi's directory, before the marimo on the PATH. A marimo older than 0.26 is refused by name before it starts, instead of a notebook that never appears.
+
 ## 0.12.0
 
 - **Breaking:** requires marimo 0.26 or later. Pi finds, watches and runs notebooks through marimo's host API: token-protected servers are followed too, kernels Pi starts keep running after Pi exits, and widget values a browser set before Pi connected are not shown until they change.
