@@ -353,7 +353,9 @@ export class NotebookState {
   }
 
   private transaction(tx: Record<string, unknown>): boolean {
-    const source = typeof tx.source === "string" ? tx.source : "unknown";
+    const raw = typeof tx.source === "string" ? tx.source : "unknown";
+    // marimo 0.26 applies the browser's edits through the host API, which it labels "host".
+    const source = raw === "host" ? "frontend" : raw;
     const changes = Array.isArray(tx.changes) ? tx.changes.map(record) : [];
     // Changes made through code mode (marimo-pair) while we watch are the agent's, for the view to mark.
     const agent = source === "code-mode" && this.live();

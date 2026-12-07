@@ -277,6 +277,13 @@ describe("the browser respelling markdown cells", () => {
     expect(nb.edited(cell)).toBe(true);
   });
 
+  test("an edit marimo 0.26 labels as host (the browser's) counts as the user's", () => {
+    const nb = new NotebookState();
+    nb.apply("kernel-ready", { cell_ids: ["a"], codes: ["x = 1"], names: ["_"], configs: [], last_executed_code: { a: "x = 1" } });
+    nb.apply("notebook-document-transaction", { transaction: { source: "host", changes: [{ type: "set-code", cellId: "a", code: "x = 2" }] } });
+    expect(nb.cells.get("a")!.editedBy).toBe("frontend");
+  });
+
   test("a reconnect after the respelling does not read as edited", () => {
     const nb = new NotebookState();
     nb.apply("kernel-ready", { cell_ids: ["a"], codes: ['mo.md("""\nText.\n""")'], names: ["_"], configs: [], last_executed_code: { a: 'mo.md("Text.")' } });
