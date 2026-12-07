@@ -8,8 +8,11 @@ import { ExecutionWaveObserver, type WaveSnapshot } from "./execution-observer.t
 import type { ShownMark } from "./novelty.ts";
 import { sameServer } from "./touch.ts";
 
-/** `pairSessionId`, when set, is what the CLI's `--session` gets (marimo 0.25.2+); `sessionId` stays the identity. */
-export interface ExecutionTarget { url: string; path: string; canonicalPath: string; sessionId: string; pairSessionId?: string }
+/**
+ * `pairSessionId`, when set, is what the CLI's `--session` gets (marimo 0.25.2+); `sessionId` stays the identity.
+ * `notebookId` (host-capable marimo, 0.26+) is selected with `--notebook` when the CLI has it.
+ */
+export interface ExecutionTarget { url: string; path: string; canonicalPath: string; sessionId: string; pairSessionId?: string; notebookId?: string }
 export interface ExecutionOwner { sessionId: string; anchorId: string }
 export type ExecutionState = "starting" | "running" | "reconnecting" | "succeeded" | "failed" | "interrupted" | "unknown";
 export interface ExecutionRecord {
@@ -150,9 +153,14 @@ function boundedEvidence(values: string[]): string[] {
   return tail.text ? tail.text.split("\n") : [];
 }
 
-function copyTarget({ url, path, canonicalPath, sessionId, pairSessionId }: ExecutionTarget): ExecutionTarget {
-  // The stable pair selector is a public session ID, not an authentication token.
-  return { url, path, canonicalPath, sessionId, ...(typeof pairSessionId === "string" && pairSessionId ? { pairSessionId } : {}) };
+/** What the configured `marimo pair execute` supports beyond the required flags. */
+interface CliSupport { notebook: boolean }
+
+const hasFlag = (help: string, flag: string): boolean => new RegExp(`${flag}(?=[\\s=,]|$)`, "u").test(help);
+
+function copyTarget({ url, path, canonicalPath, sessionId, pairSessionId, notebookId }: ExecutionTarget): ExecutionTarget {
+  // The stable pair selector and the notebook ID are public IDs, not authentication tokens.
+  return { url, path, canonicalPath, sessionId, ...(typeof pairSessionId === "string" && pairSessionId ? { pairSessionId } : {}), ...(typeof notebookId === "string" && notebookId ? { notebookId } : {}) };
 }
 
 /** Explicit whitelist also protects persisted snapshots from accidentally retaining code or credentials. */
@@ -199,7 +207,7 @@ export class ExecutionHost {
   private readonly policies = new Map<string, Policy>();
   private readonly listeners = new Map<string, Set<() => void>>();
   private readonly waits = new Set<() => void>();
-  private readonly probes = new Map<string, Promise<void>>();
+  private readonly probes = new Map<string, Promise<CliSupport>>();
   private readonly probeChildren = new Set<ChildProcess>();
   private readonly stopProbes = new Map<ChildProcess, () => void>();
   private readonly children = new Set<ChildProcess>();
@@ -543,7 +551,7 @@ export class ExecutionHost {
   private async launch(entry: Entry, spec: ExecutionStartSpec): Promise<void> {
     try {
       if (this.disposed) return;
-      await this.probe(spec.command, spec.cwd);
+      const cli = await this.probe(spec.command, spec.cwd);
       if (this.disposed || isExecutionTerminal(entry.record.state)) return;
       if (spec.isCurrent && !spec.isCurrent()) throw new Error("Notebook target changed or kernel is busy. Nothing was submitted.");
       if (this.nativeBusy(spec.target, spec.id)) throw new Error(BUSY);
@@ -556,7 +564,10 @@ export class ExecutionHost {
       } catch { /* CLI remains authoritative if read-only evidence cannot attach. */ }
       if (spec.isCurrent && !spec.isCurrent()) throw new Error("Notebook target changed or kernel is busy. Nothing was submitted.");
       const [bin, ...prefix] = spec.command;
-      const child = this.spawn(bin!, [...prefix, "pair", "execute", "--url", spec.target.url, "--session", spec.target.pairSessionId ?? spec.target.sessionId, "--code-file", "-", "--stream"],
+      // marimo 0.26 resolves --session through its notebook catalog and fails when a directory scan was cut
+      // short ("project is partial"); --notebook names the catalog entry directly.
+      const selector = spec.target.notebookId && cli.notebook ? ["--notebook", spec.target.notebookId] : ["--session", spec.target.pairSessionId ?? spec.target.sessionId];
+      const child = this.spawn(bin!, [...prefix, "pair", "execute", "--url", spec.target.url, ...selector, "--code-file", "-", "--stream"],
         { cwd: spec.cwd, shell: false, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"] });
       entry.child = child;
       this.children.add(child);
@@ -606,11 +617,11 @@ export class ExecutionHost {
     }
   }
 
-  private probe(command: string[], cwd: string): Promise<void> {
+  private probe(command: string[], cwd: string): Promise<CliSupport> {
     const key = JSON.stringify([command, cwd]);
     const cached = this.probes.get(key);
     if (cached) return cached;
-    const promise = new Promise<void>((resolve, reject) => {
+    const promise = new Promise<CliSupport>((resolve, reject) => {
       let child: ChildProcess;
       try { child = this.spawn(command[0]!, [...command.slice(1), "pair", "execute", "--help"], { cwd, shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] }); }
       catch (error) { reject(error); return; }
@@ -624,7 +635,7 @@ export class ExecutionHost {
         settled = true;
         clearTimeout(timer);
         this.stopProbes.delete(child);
-        if (error) reject(error); else resolve();
+        if (error) reject(error); else resolve({ notebook: hasFlag(output.text, "--notebook") });
       };
       const timer = setTimeout(() => {
         this.terminate(child, "SIGKILL");
@@ -638,7 +649,7 @@ export class ExecutionHost {
         this.probeChildren.delete(child);
         output.end();
         const flags = ["--url", "--session", "--code-file", "--stream"];
-        done(code === 0 && !signal && flags.every((flag) => new RegExp(`${flag}(?=[\\s=,]|$)`, "u").test(output.text)) ? undefined
+        done(code === 0 && !signal && flags.every((flag) => hasFlag(output.text, flag)) ? undefined
           : new Error("Official marimo pair execute CLI lacks required --url, --session, --code-file - and --stream support; configure execution.command."));
       });
     });

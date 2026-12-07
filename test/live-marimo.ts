@@ -264,10 +264,13 @@ class LiveMarimo {
 
   async runPair(sessionId: string, code: string): Promise<void> {
     // The browser consumer id keys /api/sessions, but the CLI takes the stable id in its value.
-    const stableId = (await this.sessions()).find((session) => session.sessionId === sessionId)?.pairSessionId;
+    const session = (await this.sessions()).find((entry) => entry.sessionId === sessionId);
+    const stableId = session?.pairSessionId;
     if (!stableId) throw this.server!.diagnostic(`live marimo pair execute: no stable session id for ${sessionId}`);
+    // As Pi does: a host-capable marimo (0.26+) is selected by notebook, which a partial catalog cannot refuse.
+    const selector = session.notebookId ? ["--notebook", session.notebookId] : ["--session", stableId];
     // In default JSON mode the CLI puts failure details on stdout, which the fixture discards.
-    const run = this.launch(["pair", "execute", "--url", this.url, "--session", stableId, "--code-file", "-", "--stream"], code);
+    const run = this.launch(["pair", "execute", "--url", this.url, ...selector, "--code-file", "-", "--stream"], code);
     const reason = await bounded(run.exited, 30_000, () => run.diagnostic("live marimo pair execute timed out"));
     await bounded(run.closed, STOP_MS, () => run.diagnostic("live marimo pair execute did not close"));
     if (reason !== "exit 0") throw run.diagnostic(`live marimo pair execute failed: ${reason}`);

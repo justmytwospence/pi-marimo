@@ -60,6 +60,8 @@ function setup(mode: "subscribed" | "all" | "off" = "subscribed", options: {
   inline?: boolean;
   context?: boolean;
   holdHelp?: boolean;
+  /** What `marimo pair execute --help` prints. */
+  help?: string;
   observerFactory?: (settings: ExecutionObserverOptions) => WaveObserver;
 } = {}) {
   let nextEntry = 0;
@@ -101,7 +103,7 @@ function setup(mode: "subscribed" | "all" | "off" = "subscribed", options: {
       const child = new Child();
       if (args.includes("--help")) {
         probes.push(child);
-        if (!options.holdHelp) queueMicrotask(() => { child.stdout.write("--url --session --code-file --stream\n"); child.finish(); });
+        if (!options.holdHelp) queueMicrotask(() => { child.stdout.write(options.help ?? "--url --session --code-file --stream\n"); child.finish(); });
       } else {
         children.push(child);
         if (options.inline) child.stdin.once("finish", () => { child.stdout.write("inline result\n"); child.finish(); });
@@ -173,6 +175,24 @@ test("marimo 0.25.2: the CLI gets the stable pair session id, while the socket i
   expect(x.spawns.at(-1)?.args).toEqual(["pair", "execute", "--url", "http://localhost:2799", "--session", "sess-stable", "--code-file", "-", "--stream"]);
   expect(x.acquireTarget).toHaveBeenCalledWith(x.followed[0]);
   expect(x.followed[0]!.attachment.sessionId).toBe("kernel");
+  x.children[0]!.finish();
+});
+
+test("marimo 0.26: a notebook with a host id is selected with --notebook when the CLI has it", async () => {
+  const x = setup("subscribed", { help: "--url --notebook ID --session ID --code-file --stream\n" }); x.start(); x.register();
+  x.followed[0]!.attachment.pairSessionId = "sess-stable";
+  x.followed[0]!.attachment.notebookId = "nb-1";
+  await x.tool("marimo_execute", { code: "print(1)", yield_ms: 0 });
+  expect(x.spawns.at(-1)?.args).toEqual(["pair", "execute", "--url", "http://localhost:2799", "--notebook", "nb-1", "--code-file", "-", "--stream"]);
+  x.children[0]!.finish();
+});
+
+test("a CLI without --notebook keeps --session even when the notebook has a host id", async () => {
+  const x = setup(); x.start(); x.register();
+  x.followed[0]!.attachment.pairSessionId = "sess-stable";
+  x.followed[0]!.attachment.notebookId = "nb-1";
+  await x.tool("marimo_execute", { code: "print(1)", yield_ms: 0 });
+  expect(x.spawns.at(-1)?.args).toEqual(["pair", "execute", "--url", "http://localhost:2799", "--session", "sess-stable", "--code-file", "-", "--stream"]);
   x.children[0]!.finish();
 });
 

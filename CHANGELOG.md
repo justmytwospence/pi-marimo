@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- marimo 0.26: `marimo_execute` selects a notebook with `--notebook` when marimo gives it a notebook id. Selecting it with `--session` failed with "project is partial" whenever marimo's directory scan stopped early.
 - marimo 0.26: cell status, outputs, errors and console arrive again. marimo now reports them as host `execution`, `output` and `console` events instead of `cell-op` messages, which Pi had been dropping.
 - Pi's agent attachment asks marimo for attachment and custom events only (`kinds`, marimo 0.26), instead of every notebook event.
 
