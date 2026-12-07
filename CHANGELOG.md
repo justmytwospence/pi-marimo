@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- After an upgrade, `/reload` now picks up the new release's Python execution: the process-wide execution host survived reloads with the old release's code, so a Pi started before 0.12 kept calling `marimo pair execute --session host-nb-…`, which marimo 0.26 rejects with "No notebook host-nb-…". An idle host from another load is replaced at session start; a busy one is kept until it is idle.
+
 ## 0.13.0
 
 - The agent can open notebooks itself: `marimo_execute` and `marimo_cells` given a notebook path Pi does not follow yet start its waiting server's kernel, or a server, before they run; a `marimo_cells` apply of only creates on a new `.py` path makes the notebook. Before, only `/marimo edit` and `/marimo new` could.

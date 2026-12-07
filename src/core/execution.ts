@@ -449,6 +449,11 @@ export class ExecutionHost {
     };
   }
 
+  /** No CLI client, probe or unfinished execution: replacing this host loses nothing the session cannot restore. */
+  idle(): boolean {
+    return this.children.size === 0 && this.probeChildren.size === 0 && [...this.records.values()].every((e) => isExecutionTerminal(e.record.state));
+  }
+
   /** Process exit/test isolation only. Kills ONLY this host's clients, never notebook servers.
    * Closing an official client may interrupt scratch execution; no exit-survival guarantee. */
   dispose(): void {
@@ -746,13 +751,37 @@ export class ExecutionHost {
 }
 
 const KEY = Symbol.for("pi-marimo.executions.v1");
-/** Call from session startup only: importing the extension starts no clients or timers. */
+const EXIT_HOOK = Symbol.for("pi-marimo.executions.exit-hook.v1");
+
+/** Whether a host, possibly from another load of this module, has no client, probe or execution in flight. Reads its fields duck-typed: older releases have no `idle()`. */
+export function hostIdle(host: unknown): boolean {
+  const h = host as { idle?: () => boolean; children?: Set<unknown>; probeChildren?: Set<unknown>; records?: Map<string, { record?: { state?: ExecutionState } }> };
+  if (typeof h.idle === "function") return h.idle();
+  if ((h.children?.size ?? 0) > 0 || (h.probeChildren?.size ?? 0) > 0) return false;
+  for (const entry of h.records?.values() ?? []) if (entry.record?.state && !isExecutionTerminal(entry.record.state)) return false;
+  return true;
+}
+
+/** Call from session startup only: importing the extension starts no clients or timers.
+ * The host outlives `/reload` so running clients survive it, but its code is whatever release created it: an
+ * idle host from another load of this module (an upgrade, or a reload of a development checkout) is disposed
+ * and replaced, or an upgraded Pi keeps running the old release's CLI invocation. A busy one is kept until a
+ * later session start finds it idle; records come back from the session's snapshots either way. */
 export function ownExecutions(): ExecutionHost {
   const global = globalThis as Record<symbol, ExecutionHost | undefined>;
+  const existing: unknown = global[KEY];
+  if (existing && !(existing instanceof ExecutionHost) && hostIdle(existing)) {
+    try { (existing as { dispose?: () => void }).dispose?.(); } catch { /* an older host's teardown must not block its replacement */ }
+    global[KEY] = undefined;
+  }
   if (!global[KEY]) {
-    const host = new ExecutionHost();
-    global[KEY] = host;
-    process.once("exit", () => host.dispose());
+    global[KEY] = new ExecutionHost();
+    // One exit hook per process, disposing whichever host is current then, however often it was replaced.
+    const hooked = global as Record<symbol, unknown>;
+    if (!hooked[EXIT_HOOK]) {
+      hooked[EXIT_HOOK] = true;
+      process.once("exit", () => { try { (global[KEY] as { dispose?: () => void } | undefined)?.dispose?.(); } catch { /* exiting */ } });
+    }
   }
   return global[KEY]!;
 }

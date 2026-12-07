@@ -917,6 +917,33 @@ test("process singleton is stable and inert on retrieval (never dispose the shar
   expect(ownExecutions()).toBe(first);
 });
 
+test("an idle host from another load of the module is replaced, a busy one kept", () => {
+  const KEY = Symbol.for("pi-marimo.executions.v1");
+  const g = globalThis as Record<symbol, unknown>;
+  const saved = g[KEY];
+  try {
+    // A pre-upgrade host: no idle(), its own class, a terminal record and no clients.
+    const disposed: string[] = [];
+    const stale = { children: new Set(), probeChildren: new Set(), records: new Map([["a", { record: { state: "unknown" } }]]), dispose: () => disposed.push("stale") };
+    g[KEY] = stale;
+    const fresh = ownExecutions();
+    expect(fresh).toBeInstanceOf(ExecutionHost);
+    expect(disposed).toEqual(["stale"]);
+    expect(ownExecutions()).toBe(fresh);
+
+    const busy = { children: new Set([{}]), probeChildren: new Set(), records: new Map(), dispose: () => disposed.push("busy") };
+    g[KEY] = busy;
+    expect(ownExecutions()).toBe(busy);
+    busy.children.clear();
+    busy.records.set("b", { record: { state: "running" } });
+    expect(ownExecutions()).toBe(busy);
+    expect(disposed).toEqual(["stale"]);
+    fresh.dispose();
+  } finally {
+    g[KEY] = saved;
+  }
+});
+
 describe("stripScratchLens", () => {
   const lens = "<div style='display: flex;flex: 1;flex-direction: column;justify-content: flex-start;align-items: normal;flex-wrap: nowrap;gap: 0.5rem'><marimo-ui-element object-id='__scratch__-0' random-id='7543c403-2059-7c6d-0aef-623cb0e830ba'><marimo-anywidget data-initial-value='{&quot;model_id&quot;:&quot;7f2d&quot;}' data-label='null' data-model-id='&quot;7f2d&quot;'></marimo-anywidget></marimo-ui-element></div>";
   test("drops the Lens marimo mounts in the scratchpad", () => {
