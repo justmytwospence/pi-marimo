@@ -33,11 +33,11 @@ npx skills add marimo-team/marimo-pair -s marimo-pair -a pi   # lets the agent e
 3. Press `ctrl+'`. The notebook docks beside the chat and follows the running cell.
 4. `ctrl+]` switches between the chat and the notebook, and `?` lists every key.
 
-A notebook you already have open in the browser (started with `marimo edit --no-token`) is followed automatically when it is under Pi's working directory.
+A notebook you already have running in a marimo server (started with `marimo edit`) is followed automatically when it is under Pi's working directory.
 
 ## Compatibility
 
-marimo 0.25.2 and marimo main (the host protocol); charts need a terminal with Kitty graphics (Ghostty, Kitty, herdr). [Details and known gaps](https://justmytwospence.github.io/pi-marimo/compatibility/).
+marimo 0.26 or later; charts need a terminal with Kitty graphics (Ghostty, Kitty, herdr). [Details and known gaps](https://justmytwospence.github.io/pi-marimo/compatibility/).
 
 ## Documentation
 

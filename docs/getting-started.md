@@ -2,7 +2,7 @@
 
 ## Install
 
-You need [Pi](https://pi.dev) in a terminal, Node 22.19 or later, and marimo (verified with 0.25.2 and marimo main).
+You need [Pi](https://pi.dev) in a terminal, Node 22.19 or later, and marimo 0.26 or later.
 
 ```sh
 # Pi: the installer from pi.dev, or npm
@@ -30,7 +30,7 @@ pi
 4. Ask the agent: "how do weekends compare?". Watch the cell run; press `c` to jump to what it changed, `d` for the diff, `u` to revert.
 
 !!! tip
-    A notebook you already have open in the browser (started with `marimo edit --no-token`) is followed automatically when it is under Pi's working directory.
+    A notebook you already have running in a marimo server (started with `marimo edit`) is followed automatically when it is under Pi's working directory.
 
 ## If something does not show up
 

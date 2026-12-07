@@ -1,27 +1,27 @@
 # How it works
 
-pi-marimo subscribes to each notebook session's message stream (`/sse`) as a read-only kiosk viewer, so it never takes the notebook over from your browser. marimo replays the session on connect; after that pi-marimo receives every cell's code, status, output and errors, the dataflow graph and the variable values. Actions from the view are separate requests to marimo's kernel endpoints, sent through Pi's own session when the browser's is gone. Servers are found through marimo's registry (`$XDG_STATE_HOME/marimo/servers`) and each server's `/api/sessions`.
+pi-marimo subscribes to each notebook's host event stream as a read-only viewer, so it never takes the notebook over from your browser. marimo sends the notebook's cells, runs and outputs on connect; after that pi-marimo receives every cell's code, status, output and errors, the dataflow graph and the variable values. Running, interrupting and starting a kernel are host operations. Widgets, anywidget messages and table calls have no host operation yet and go to marimo's kernel endpoints, in the name of the notebook's host consumer. Servers are found through the private host record each `marimo edit` writes (`$XDG_STATE_HOME/marimo/hosts-v1`) and its catalog stream.
 
 Limits:
 
-- Widget values changed in a browser show in the view after a reconnect.
+- Widget values a browser set before pi-marimo connected show their initial value until they change.
 - "Changed by the agent" means any code-mode change; marimo cannot tell agents apart.
 - The rows and the view exist only in Pi's terminal UI.
 
 ```mermaid
 flowchart LR
   subgraph marimo
-    S[session stream /sse]
+    S["notebook event stream"]
     K["kernel endpoints /api/kernel/*"]
     H["host API /api/marimo/v1"]
   end
+  H --> S
   S --> N[NotebookState]
   N --> V[notebook view]
   N --> C[agent context]
   N --> R[rows under the prompt]
   V -- widgets, tables, scratch --> K
-  V -- run, interrupt --> H
-  V -- run, interrupt, legacy --> K
+  V -- run, interrupt, start kernel --> H
   P[pair inbox] -- attach as agent, messages --> H
 ```
 

@@ -49,13 +49,13 @@ A marimo notebook is a dataflow graph with a live kernel, not a list of cells to
 
 | pi-marimo | marimo |
 |---|---|
-| follows cells, outputs, errors and variables | the session stream (`/sse`), as a read-only viewer, so it never takes the notebook from your browser |
+| follows cells, outputs, errors and variables | the notebook's host event stream, as a read-only viewer, so it never takes the notebook from your browser |
 | the agent's edits | [marimo pair](https://docs.marimo.io/guides/generate_with_ai/marimo_pair/) and code mode in the running kernel, so edits pass the same checks as edits in the browser |
-| run, interrupt, widgets, table paging and search | the kernel endpoints; on marimo main, the host protocol |
-| finds running notebooks | marimo's server registry; on marimo main, host records |
-| Pi as a pair agent | on marimo main, Pi attaches as an agent named **Pi** and receives the notebook's messages |
+| run, interrupt, widgets, table paging and search | the host API for runs, interrupts and kernels; the kernel endpoints for widgets and tables |
+| finds running notebooks | the host records and catalogs of running servers |
+| Pi as a pair agent | Pi attaches as an agent named **Pi** and receives the notebook's messages |
 
-[How it works](how-it-works.md) has the diagram, and [Compatibility](compatibility.md) lists what differs between released marimo and main.
+[How it works](how-it-works.md) has the diagram, and [Compatibility](compatibility.md) lists which endpoint each feature uses.
 
 **If you work on marimo:** pi-marimo is a third-party client and leans on a few internal surfaces. [What would help from marimo](compatibility.md#what-would-help-from-marimo) is the short list that would let it use only supported ones.
 

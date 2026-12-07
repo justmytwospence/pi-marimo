@@ -25,7 +25,7 @@ The `/marimo` command and the tools the agent can call.
 
 A server Pi starts keeps running across `/reload` and stops when Pi exits, with `/marimo stop`, or with `S` twice in its view.
 
-`/marimo diagnose` reports all followed notebooks; provide an exact full path or unique basename to select one. It reports registry and observer state, including connection errors and attention statuses, without running Python or inspecting the browser. Observed delivery does not prove a chart painted, and in lazy mode saved-but-unrun edits retain old output. Do not rerun expensive cells merely to diagnose synchronization.
+`/marimo diagnose` reports all followed notebooks; provide an exact full path or unique basename to select one. It reports catalog and observer state, including connection errors and attention statuses, without running Python or inspecting the browser. Observed delivery does not prove a chart painted, and in lazy mode saved-but-unrun edits retain old output. Do not rerun expensive cells merely to diagnose synchronization.
 
 ## Tools the agent can call
 

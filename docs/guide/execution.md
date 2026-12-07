@@ -2,7 +2,7 @@
 
 Run long computations without blocking the conversation.
 
-pi-marimo supervises the official `marimo pair execute` CLI; marimo remains responsible for Python execution and code mode. This works standalone, without pi-bg or Herdr, and requires a compatible marimo CLI (verified with 0.25.0). The marimo-pair workflow still applies: inspect `help(cm)` first, use its scratchpad for exploration, and make durable notebook changes through code mode rather than editing the `.py` file.
+pi-marimo supervises the official `marimo pair execute` CLI; marimo remains responsible for Python execution and code mode. This works standalone, without pi-bg or Herdr, and requires a compatible marimo CLI (marimo 0.26 or later: `marimo pair execute --notebook`). The marimo-pair workflow still applies: inspect `help(cm)` first, use its scratchpad for exploration, and make durable notebook changes through code mode rather than editing the `.py` file.
 
 | tool | purpose |
 |---|---|

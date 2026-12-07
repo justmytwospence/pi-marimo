@@ -23,9 +23,9 @@ If multiple kernels hold the same notebook, or Pi cannot verify which kernel it 
 
 ## Messages from the notebook
 
-On a host-capable marimo (currently marimo main), pi-marimo attaches to each notebook the session uses as an agent named **Pi**: marimo's own editor lists it in the notebook footer, the way it lists Claude Code or Codex. When the notebook sends its agent a message (the marimo pair UI, or `POST /api/pair/notebooks/<id>/messages`), the message arrives in Pi as a prompt starting `Agent message from marimo (notebook <path>).`, a follow-up if the agent is busy.
+pi-marimo attaches to each notebook the session uses as an agent named **Pi**: marimo's own editor lists it in the notebook footer, the way it lists Claude Code or Codex. When the notebook sends its agent a message (the marimo pair UI, or `POST /api/pair/notebooks/<id>/messages`), the message arrives in Pi as a prompt starting `Agent message from marimo (notebook <path>).`, a follow-up if the agent is busy.
 
-If you detach Pi in marimo, it stays detached; `/marimo attach` reattaches. `"pair": { "inbox": false }` turns this off. Released marimo (0.25.x) does not publish a host record, so nothing happens there. See [Compatibility](../compatibility.md).
+If you detach Pi in marimo, it stays detached; `/marimo attach` reattaches. `"pair": { "inbox": false }` turns this off. See [Compatibility](../compatibility.md).
 
 ## What the agent sees
 
