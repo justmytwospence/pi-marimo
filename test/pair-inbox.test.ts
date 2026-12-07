@@ -35,7 +35,7 @@ describe("PairInbox", () => {
     inbox.sync([target]);
     await wait(30);
     inbox.dispose();
-    expect(calls[0]!.url).toBe("http://127.0.0.1:2800/api/marimo/v1/notebooks/nb-1/events?types=custom,attachment");
+    expect(calls[0]!.url).toBe("http://127.0.0.1:2800/api/marimo/v1/notebooks/nb-1/events?kinds=custom,attachment");
     expect(calls[0]!.headers).toMatchObject({ Authorization: "Bearer secret", "Marimo-Attachment-Kind": "agent", "Marimo-Attachment-Name": "Pi", "Marimo-Attachment-Identity": "pi-marimo-probe" });
     expect(messages.slice(0, 2).map((m) => m.text)).toEqual(["Please explain cell y", '{"text":"structured","cells":["vblA"]}']);
     expect(messages[0]).toMatchObject({ serverUrl: target.serverUrl, path: "/w/nb.py", notebookId: "nb-1" });

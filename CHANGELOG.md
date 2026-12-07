@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Pi's agent attachment asks marimo for attachment and custom events only (`kinds`, marimo 0.26), instead of every notebook event.
+
 ## 0.11.0
 
 - Pi observers use their own consumer identities so they do not replace the browser's connection. Observation refuses duplicate or unverifiable kernels rather than risking the editor or following the wrong kernel.

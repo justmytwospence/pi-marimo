@@ -80,7 +80,7 @@ test.skipIf(!marimoEnabled())("follows, runs and interrupts a notebook on this m
       await expect.poll(() => inbox.attachedKeys(), {
         message: "the PairInbox attached through the host API", timeout: 15_000,
       }).toHaveLength(1);
-      const res = await fetch(`${host.url}/notebooks/${encodeURIComponent(notebookId)}/events?types=attachment`, {
+      const res = await fetch(`${host.url}/notebooks/${encodeURIComponent(notebookId)}/events?kinds=attachment`, {
         headers: { Authorization: `Bearer ${host.token}`, Accept: "text/event-stream" },
         signal: AbortSignal.any([fixture.signal, AbortSignal.timeout(15_000)]),
       });
@@ -89,6 +89,7 @@ test.skipIf(!marimoEnabled())("follows, runs and interrupts a notebook on this m
       const decoder = new TextDecoder();
       const parser = new SseParser();
       const attachments: unknown[] = [];
+      const kinds = new Set<string>();
       let snapshotReady = false;
       try {
         while (!snapshotReady) {
@@ -99,6 +100,7 @@ test.skipIf(!marimoEnabled())("follows, runs and interrupts a notebook on this m
               snapshotReady = true;
               break;
             }
+            if (event.event) kinds.add(event.event);
             if (event.event === "attachment") attachments.push(JSON.parse(event.data));
           }
         }
@@ -107,6 +109,8 @@ test.skipIf(!marimoEnabled())("follows, runs and interrupts a notebook on this m
         reader.releaseLock();
       }
       expect(snapshotReady).toBe(true);
+      // marimo honours the `kinds` filter: the snapshot carries attachments only, not cells or outputs.
+      expect([...kinds]).toEqual(["attachment"]);
       expect(attachments).toContainEqual(expect.objectContaining({
         attachment: expect.objectContaining({ identity: "pi-marimo-e2e", kind: "agent", name: "Pi" }),
       }));

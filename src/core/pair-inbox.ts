@@ -85,7 +85,7 @@ export class PairInbox {
       const host = await find(target.serverUrl);
       if (!host) { entry.done = true; return; }
       try {
-        const res = await doFetch(`${host.url}/notebooks/${encodeURIComponent(target.notebookId)}/events?types=custom,attachment`, {
+        const res = await doFetch(`${host.url}/notebooks/${encodeURIComponent(target.notebookId)}/events?kinds=custom,attachment`, {
           signal,
           headers: {
             Authorization: `Bearer ${host.token}`,
