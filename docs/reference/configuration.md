@@ -46,7 +46,7 @@ Settings live in `marimo.json`.
 | `view.icons` | `true` | Nerd Font icons on status chips and diagnostics; `false` draws chips as plain symbols (◌ ✗ ⊘ ↻ ✎ ± + –), shows diagnostic labels alone and draws table checkboxes as ■/□ and newlines in values as ⏎, for fonts without those symbols |
 | `view.editor.command` | `"nvim"` | Neovim executable as one nonempty string, not a shell command |
 | `view.editor.options` | see above | native allowlist only: `tabstop` and `shiftwidth` integers 1–16, `scrolloff` 0–20, and booleans `expandtab`, `ignorecase`, `smartcase` |
-| `server.command` | `[]` | how Pi starts marimo; empty means `uv run marimo` in a uv project, else `marimo` |
+| `server.command` | `[]` | how Pi starts marimo; empty means the notebook's project marimo (`uv run marimo` at the nearest `uv.lock` above the notebook, else that project's `.venv/bin/marimo`), else `marimo` on the PATH. A marimo older than 0.26 is refused before it starts |
 | `execution.command` | `[]` | argv prefix for official CLI execution; empty reuses a Pi-owned server's command/directory, then the server-command fallback |
 | `pair.inbox` | `true` | attach to each notebook as an agent and turn notebook agent messages into prompts |
 | `completion.mode` | `"subscribed"` | `"subscribed"`, `"all"` or `"off"`; changed on session start/reload, without stopping computation |

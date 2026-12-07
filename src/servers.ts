@@ -4,11 +4,11 @@
 // `/marimo stop` (or `S` twice in the notebook view). They run without a token so the widget and table
 // endpoints, which want the editor's token, need none; the watcher finds them through their host record
 // like any other server.
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { open, readdir } from "node:fs/promises";
 import { createServer } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { sameServer } from "./core/touch.ts";
 
 /** A new notebook, as marimo writes an empty one. */
@@ -27,11 +27,61 @@ if __name__ == "__main__":
     app.run()
 `;
 
-/** How to run marimo: as configured, else through uv in a uv project, else marimo on the PATH. */
-export function serverCommand(configured: readonly unknown[], cwd: string, exists: (path: string) => boolean = existsSync): string[] {
+/**
+ * How to run marimo for a notebook in `from` (its directory): as configured, else the nearest
+ * project's marimo, looking up from that directory: through uv where a `uv.lock` is, else the
+ * project's `.venv` where it has marimo. Only then marimo on the PATH, which may be a different
+ * (older) install than the project's. `cwd` is where it will run: uv is pointed at a project
+ * elsewhere.
+ */
+export function serverCommand(configured: readonly unknown[], from: string, exists: (path: string) => boolean = existsSync, cwd = from): string[] {
   const given = configured.filter((s): s is string => typeof s === "string" && s.length > 0);
   if (given.length) return given;
-  return exists(join(cwd, "uv.lock")) ? ["uv", "run", "marimo"] : ["marimo"];
+  for (let dir = from, i = 0; i < 64; i++) {
+    if (exists(join(dir, "uv.lock"))) return dir === cwd ? ["uv", "run", "marimo"] : ["uv", "run", "--project", dir, "marimo"];
+    for (const bin of [join(dir, ".venv", "bin", "marimo"), join(dir, ".venv", "Scripts", "marimo.exe")]) if (exists(bin)) return [bin];
+    const up = dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  return ["marimo"];
+}
+
+/** The oldest marimo pi-marimo follows: it needs the host API marimo 0.26 added. */
+export const MIN_MARIMO: readonly [number, number] = [0, 26];
+
+export type RunVersion = (command: readonly string[], cwd: string) => Promise<string>;
+
+const runVersion: RunVersion = (command, cwd) => new Promise((resolve, reject) => {
+  const [bin, ...pre] = command;
+  if (!bin) { reject(new Error("no marimo command")); return; }
+  execFile(bin, [...pre, "--version"], { cwd, timeout: 120_000 }, (error, stdout) => (error ? reject(error) : resolve(String(stdout))));
+});
+
+const checkedCommands = new Set<string>();
+
+/**
+ * Fails, naming the command and its version, when the marimo a server would start with is older
+ * than pi-marimo can follow: started anyway, its notebook would never appear. A version it cannot
+ * read is let through (the start then reports what goes wrong).
+ */
+export async function checkMarimoVersion(command: readonly string[], cwd: string, run: RunVersion = runVersion): Promise<void> {
+  const key = JSON.stringify([command, cwd]);
+  if (checkedCommands.has(key)) return;
+  let out: string;
+  try {
+    out = await run(command, cwd);
+  } catch (e) {
+    throw new Error(`could not run ${command.join(" ")} --version: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const m = /(\d+)\.(\d+)(?:\.(\d+))?/u.exec(out);
+  if (m) {
+    const [major, minor] = [Number(m[1]), Number(m[2])];
+    if (major < MIN_MARIMO[0] || (major === MIN_MARIMO[0] && minor < MIN_MARIMO[1])) {
+      throw new Error(`${command.join(" ")} is marimo ${m[0]}, but pi-marimo needs ${MIN_MARIMO.join(".")} or later; upgrade that marimo or set server.command`);
+    }
+  }
+  checkedCommands.add(key);
 }
 
 /** A port nothing listens on now. */

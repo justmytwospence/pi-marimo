@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, expect, test } from "vitest";
-import { OwnServers, findNotebookFiles, serverCommand } from "../src/servers.js";
+import { OwnServers, checkMarimoVersion, findNotebookFiles, serverCommand } from "../src/servers.js";
 import { executionCommand } from "../src/index.js";
 
 const fake = fileURLToPath(new URL("./fixtures/fake-marimo.mjs", import.meta.url));
@@ -14,6 +14,46 @@ test("the marimo command: as configured, else uv in a uv project, else marimo", 
   expect(serverCommand(["uvx", "marimo", 3], "/p", () => true)).toEqual(["uvx", "marimo"]);
   expect(serverCommand([], "/p", (p) => p === "/p/uv.lock")).toEqual(["uv", "run", "marimo"]);
   expect(serverCommand([], "/p", () => false)).toEqual(["marimo"]);
+});
+
+test("the marimo command is the notebook's project's, looking up from its directory, before the PATH's", () => {
+  const has = (...paths: string[]) => (p: string) => paths.includes(p);
+  // A worktree notebook without a project of its own uses the enclosing checkout's .venv.
+  expect(serverCommand([], "/p/.worktrees/w/nb", has("/p/.venv/bin/marimo"), "/p")).toEqual(["/p/.venv/bin/marimo"]);
+  // uv runs from Pi's directory, so a project elsewhere is named.
+  expect(serverCommand([], "/p/nb", has("/p/uv.lock"), "/p")).toEqual(["uv", "run", "marimo"]);
+  expect(serverCommand([], "/p/nb", has("/p/uv.lock"), "/elsewhere")).toEqual(["uv", "run", "--project", "/p", "marimo"]);
+  // The nearest project wins.
+  expect(serverCommand([], "/p/sub/nb", has("/p/sub/uv.lock", "/p/.venv/bin/marimo"), "/p")).toEqual(["uv", "run", "--project", "/p/sub", "marimo"]);
+  expect(serverCommand([], "/p/sub/nb", has("/p/sub/.venv/bin/marimo", "/p/uv.lock"), "/p")).toEqual(["/p/sub/.venv/bin/marimo"]);
+  expect(serverCommand([], "/p/sub", has("/p/.venv/Scripts/marimo.exe"))).toEqual(["/p/.venv/Scripts/marimo.exe"]);
+  expect(serverCommand(["uvx", "marimo"], "/p/nb", has("/p/.venv/bin/marimo"))).toEqual(["uvx", "marimo"]);
+  expect(serverCommand([], "/p/nb", () => false)).toEqual(["marimo"]);
+});
+
+test("a marimo older than 0.26 is refused by name before a server starts", async () => {
+  const old = async () => "0.25.2\n";
+  await expect(checkMarimoVersion(["marimo"], "/old", old)).rejects.toThrow("marimo is marimo 0.25.2, but pi-marimo needs 0.26 or later");
+  // A refusal is not remembered: upgrading fixes it without restarting Pi.
+  await expect(checkMarimoVersion(["marimo"], "/old", async () => "0.26.1")).resolves.toBeUndefined();
+  let runs = 0;
+  const counted = async () => { runs++; return "marimo 1.0.0"; };
+  await checkMarimoVersion(["m"], "/new", counted);
+  await checkMarimoVersion(["m"], "/new", counted);
+  expect(runs).toBe(1);
+  await expect(checkMarimoVersion(["unreadable"], "/x", async () => "dev build")).resolves.toBeUndefined();
+  await expect(checkMarimoVersion(["missing"], "/x", async () => { throw new Error("ENOENT"); })).rejects.toThrow("could not run missing --version: ENOENT");
+});
+
+test("the version check runs the command itself", async () => {
+  const command = [process.execPath, fake];
+  process.env.FAKE_MARIMO_VERSION = "0.25.2";
+  try {
+    await expect(checkMarimoVersion(command, tmpdir())).rejects.toThrow("is marimo 0.25.2");
+  } finally {
+    delete process.env.FAKE_MARIMO_VERSION;
+  }
+  await expect(checkMarimoVersion(command, tmpdir())).resolves.toBeUndefined();
 });
 
 test("execution command precedence preserves the server's startup project without changing explicit overrides", () => {

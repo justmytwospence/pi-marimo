@@ -1,7 +1,12 @@
-// Stands in for `marimo edit` in servers.test.ts: serves /health on --port, or fails with --fail.
+// Stands in for `marimo edit` in servers.test.ts: serves /health on --port, or fails with --fail;
+// `--version` prints FAKE_MARIMO_VERSION (0.26.1 by default).
 import { createServer } from "node:http";
 
 const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  console.log(process.env.FAKE_MARIMO_VERSION ?? "0.26.1");
+  process.exit(0);
+}
 if (args.includes("--fail")) {
   console.error("boom: no notebook");
   process.exit(3);
