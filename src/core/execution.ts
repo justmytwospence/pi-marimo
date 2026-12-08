@@ -44,6 +44,8 @@ export interface ExecutionActivity {
   failed?: boolean;
   endedAt?: number;
   summary?: string;
+  /** The last finished execute request's state, for short row labels. */
+  outcome?: ExecutionState;
 }
 export interface ExecutionStartSpec {
   id: string;
@@ -445,7 +447,7 @@ export class ExecutionHost {
       startedAt: active.length ? Math.min(...active.map((r) => r.startedAt)) : terminal?.startedAt,
       detail: [...(active.some((r) => r.kind === "execute") ? ["executing Python"] : []),
         ...(active.some((r) => r.notification !== "none" && r.delivery !== "suppressed") ? ["resume armed"] : [])],
-      failed: !!terminal && terminal.state !== "succeeded", endedAt: terminal?.endedAt, summary: terminal?.summary,
+      failed: !!terminal && terminal.state !== "succeeded", endedAt: terminal?.endedAt, summary: terminal?.summary, outcome: terminal?.state,
     };
   }
 

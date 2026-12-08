@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The rows under the prompt say how a notebook's last Python request ended in a few words (`ran 2.4s · 7m ago`, `failed after 1.2s`, `interrupted`, `outcome unknown`) instead of the agent-facing sentence "Python request succeeded; notebook descendants may still be running or have errors.", which stays in the execution record.
+
 ## 0.13.1
 
 - After an upgrade, `/reload` now picks up the new release's Python execution: the process-wide execution host survived reloads with the old release's code, so a Pi started before 0.12 kept calling `marimo pair execute --session host-nb-…`, which marimo 0.26 rejects with "No notebook host-nb-…". An idle host from another load is replaced at session start; a busy one is kept until it is idle.

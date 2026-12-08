@@ -14,7 +14,8 @@
 import { basename } from "../core/io.ts";
 import { shortWhere, statusParts } from "../core/render.ts";
 import { interruptKey, notebookKey } from "./identity.ts";
-import { elapsed } from "../core/render.ts";
+import { elapsed, formatDuration } from "../core/render.ts";
+import { runTime } from "./time.ts";
 import type { Followed } from "../core/watcher.ts";
 import { busy } from "../core/hold.ts";
 import { kernelStateParts, lensParts } from "../bg.ts";
@@ -29,7 +30,22 @@ interface Ended {
   at: number;
   ms: number;
   failed: boolean;
+  /** Short row text: `ran 4s`, `failed after 2s`, `interrupted`. */
   summary: string;
+  /** The native summary it came from, to notice a newer outcome. */
+  source?: string;
+}
+
+type Activity = { running: boolean; startedAt?: number; detail: string[]; failed?: boolean; endedAt?: number; summary?: string; outcome?: string };
+
+/** A native outcome in a few words; the full summary stays in the execution record for the agent. */
+function outcomeText(native: Activity, ms: number, broke = 0): string {
+  const errors = broke ? ` · ${broke} error${broke === 1 ? "" : "s"}` : "";
+  const outcome = native.outcome ?? (native.failed ? "failed" : "succeeded");
+  if (outcome === "succeeded") return `ran ${formatDuration(ms)}${errors}`;
+  if (outcome === "failed") return `failed after ${formatDuration(ms)}${errors}`;
+  if (outcome === "interrupted") return `interrupted after ${formatDuration(ms)}`;
+  return "outcome unknown";
 }
 
 /** `fit.py:2718 · running Model fit 0:12 · 2 queued · 1 error: ...`: the notebook as the footer drew it, in the same colors. */
@@ -55,7 +71,7 @@ export interface SourceActions {
   /** The pi-bg servers standing for this notebook. */
   servers?(f: Followed): string[];
   /** Native execution activity supplements document-cell state without requiring a companion package. */
-  executionActivity?(f: Followed): { running: boolean; startedAt?: number; detail: string[]; failed?: boolean; endedAt?: number; summary?: string };
+  executionActivity?(f: Followed): Activity;
   /** The followed notebooks this session uses, which the rows under the prompt list (default: all followed). */
   engaged?(): Followed[];
   /** Opens a URL in the browser. */
@@ -172,14 +188,16 @@ export class NotebookSource {
       // Even an inline request can fail before the next row render observes it running.
       const previous = this.ended.get(path);
       if (native?.endedAt !== undefined && native.summary && (native.endedAt > (previous?.at ?? -Infinity)
-        || (native.endedAt === previous?.at && (native.summary !== previous.summary || (native.failed === true) !== previous.failed)))) {
-        this.ended.set(path, { at: native.endedAt, ms: Math.max(0, native.endedAt - (native.startedAt ?? native.endedAt)), failed: native.failed === true, summary: native.summary });
+        || (native.endedAt === previous?.at && (native.summary !== previous.source || (native.failed === true) !== previous.failed)))) {
+        const ms = Math.max(0, native.endedAt - (native.startedAt ?? native.endedAt));
+        this.ended.set(path, { at: native.endedAt, ms, failed: native.failed === true, summary: outcomeText(native, ms), source: native.summary });
       }
       if (!run || f.connection !== "connected") continue;
       this.runs.delete(path);
       const broke = f.notebook.errors().filter((c) => !run.startErrors.has(c.id)).length;
       const at = native?.endedAt ?? now;
-      this.ended.set(path, { at, ms: Math.max(0, at - run.since), failed: native?.failed === true || broke > 0, summary: native?.summary ?? `ran ${elapsed(now - run.since)}${broke ? ` · ${broke} error${broke === 1 ? "" : "s"}` : ""}` });
+      const ms = Math.max(0, at - run.since);
+      this.ended.set(path, { at, ms, failed: native?.failed === true || broke > 0, summary: outcomeText(native?.summary ? native : { running: false, detail: [] }, ms, broke), source: native?.summary });
     }
     for (const p of [...this.runs.keys(), ...this.ended.keys()]) if (!paths.has(p)) { this.runs.delete(p); this.ended.delete(p); }
     const open = new Set<string>();
@@ -224,7 +242,7 @@ export class NotebookSource {
       const native = this.actions.executionActivity?.(f);
       const state = kernelStateParts(f).filter(part => part !== "idle" || !native?.running);
       const status: ActivityEntry["status"] = run ? "running" : this.alerting(path) ? "failed" : "done";
-      const stats = run ? elapsed(now - run.since) : ended ? `${ended.summary} · ${elapsed(now - ended.at)} ago` : f.connection === "connected" ? "idle" : f.connection;
+      const stats = run ? elapsed(now - run.since) : ended ? `${ended.summary} · ${runTime(ended.at, now)}` : f.connection === "connected" ? "idle" : f.connection;
       return {
         key: path,
         stopToken: interruptKey(f),
@@ -259,7 +277,7 @@ export class NotebookSource {
         sp.queued ? th.fg("muted", `${sp.queued} queued`) : "",
         sp.errors ? `${th.fg("error", `${sp.errors} error${sp.errors === 1 ? "" : "s"}`)}${sp.firstError ? `${th.fg("dim", ":")} ${th.fg("muted", sp.firstError)}${sp.errors > 1 ? th.fg("muted", ` +${sp.errors - 1}`) : ""}` : ""}` : "",
         ...extras.map((x) => th.fg("dim", x)),
-        ...(!sp.running && !native?.running && ended ? [th.fg("dim", `${ended.summary} · ${elapsed(now - ended.at)} ago`)] : []),
+        ...(!sp.running && !native?.running && ended ? [th.fg("dim", `${ended.summary} · ${runTime(ended.at, now)}`)] : []),
       ]);
       return { path: f.attachment.path, entry: { ...e, detail: [where, e.detail].filter(Boolean).join(" · "), stats, line } };
     });
@@ -289,7 +307,7 @@ export class NotebookSource {
   /** How the notebook's last run went, for its view: `ran 2m 3s · 1 error · 5m ago`. */
   lastRun(f: Followed, now = Date.now()): string | undefined {
     const ended = this.ended.get(notebookKey(f));
-    return ended ? `${ended.summary} · ${elapsed(now - ended.at)} ago` : undefined;
+    return ended ? `${ended.summary} · ${runTime(ended.at, now)}` : undefined;
   }
 
   /** The notebook to open from the pill: a running one, then a failed one, then the current one. */

@@ -122,9 +122,24 @@ test("an inline native failure alerts once and a prompt clears its standalone ro
   const source = new NotebookSource({ followed: () => [f], open: async () => {}, interrupt: async () => {}, changed: () => {}, hostedChanged: () => {}, executionActivity: () => ({ running: false, startedAt: 100, endedAt: 200, failed: true, summary: "Python request failed", detail: [] }) });
   source.update([f], 300);
   expect(source.entries(300)[0]!.status).toBe("failed");
-  expect(source.rows(300)[0]!.line!(theme)).toContain("Python request failed");
+  expect(source.rows(300)[0]!.line!(theme)).toContain("failed after 100ms · just now");
+  expect(source.rows(300)[0]!.line!(theme)).not.toContain("Python request");
   source.seen(400); source.update([f], 500);
   expect(source.entries(500)[0]!.status).toBe("done");
+});
+
+test.each([
+  ["succeeded", false, "ran 2.5s · 1m ago"],
+  ["failed", true, "failed after 2.5s · 1m ago"],
+  ["interrupted", true, "interrupted after 2.5s · 1m ago"],
+  ["unknown", true, "outcome unknown · 1m ago"],
+])("a native %s outcome shows as a short row label", (outcome, failed, label) => {
+  const f = followed();
+  const source = new NotebookSource({ followed: () => [f], open: async () => {}, interrupt: async () => {}, changed: () => {}, hostedChanged: () => {}, executionActivity: () => ({ running: false, startedAt: 0, endedAt: 2_500, failed, outcome, summary: "Python request succeeded; notebook descendants may still be running or have errors.", detail: [] }) });
+  source.update([f], 70_000);
+  const line = source.rows(70_000)[0]!.line!(theme);
+  expect(line).toContain(label);
+  expect(line).not.toContain("descendants");
 });
 
 test("a newer inline success clears a native failure even when terminal timestamps tie", () => {
@@ -135,7 +150,7 @@ test("a newer inline success clears a native failure even when terminal timestam
   expect(source.entries(300)[0]!.status).toBe("failed");
   failed = false; source.update([f], 301);
   expect(source.entries(301)[0]!.status).toBe("done");
-  expect(source.rows(301)[0]!.line!(theme)).toContain("Python request succeeded");
+  expect(source.rows(301)[0]!.line!(theme)).toContain("ran 100ms · just now");
 });
 
 test("the notebook view includes native scratch execution in its two-press interrupt gate", () => {

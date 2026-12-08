@@ -569,7 +569,7 @@ test("the notebooks as background work: a source for the hosts, its own pill alo
   // The run ends with an error: its row reads failed until the user's next message.
   server.feeds.at(-1)!(rest);
   await until(() => /nb\.py.*✗/u.test(x.pillText() ?? ""));
-  expect(section.entries(Date.now())[0]).toMatchObject({ status: "failed", stats: expect.stringMatching(/^ran \d+s · 1 error/u) });
+  expect(section.entries(Date.now())[0]).toMatchObject({ status: "failed", stats: expect.stringMatching(/^ran [\d.]+m?s · 1 error/u) });
   await x.fire("input", { source: "interactive" });
   await until(() => !/✗/u.test(x.pillText() ?? ""));
   // Idle, nothing failed: the row stays, to select and open the notebook.
