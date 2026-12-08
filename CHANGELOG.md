@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A click on a notebook's name in the rows under the prompt opens it in the browser; the name is a link to its server's editor. A click elsewhere on the row still opens Pi's view.
+
 ## 0.13.2
 
 - The rows under the prompt say how a notebook's last Python request ended in a few words (`ran 2.4s · 7m ago`, `failed after 1.2s`, `interrupted`, `outcome unknown`) instead of the agent-facing sentence "Python request succeeded; notebook descendants may still be running or have errors.", which stays in the execution record.

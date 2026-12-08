@@ -56,7 +56,7 @@ import { requestEditorFactory } from "./editor-contract.ts";
 import type { Cell, NotebookState } from "./core/notebook.ts";
 import { PillView } from "./pill.ts";
 import { notebookKey } from "./ui/identity.ts";
-import { NotebookSource, type Unopened } from "./ui/source.ts";
+import { NotebookSource, notebookUrl, type Unopened } from "./ui/source.ts";
 import { openUrl, waitingStatus, waitingUrl } from "./waiting.ts";
 import { NotebookView, type ViewActions, type ViewState } from "./ui/view.ts";
 import { NotebookSplit } from "./ui/split.ts";
@@ -537,7 +537,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
     followed: () => watcher?.followed() ?? [],
     interrupt: (f) => interruptKernel(f.attachment),
     executionActivity,
-    openInBrowser: (f) => openUrl(`${f.attachment.url}/?file=${encodeURIComponent(f.attachment.path)}`),
+    openInBrowser: (f) => openUrl(notebookUrl(f.attachment)),
     run: (f, cells) => runCells(f.attachment, cells),
     servers: (f) => [...bg.servers(f.attachment.path), ...(ownServers().find(f.attachment.url) ? ["started by Pi"] : [])],
     stopServers: (f) => bg.stopServers(f.attachment.path) + (ownServers().stop(f.attachment.url) ? 1 : 0),

@@ -281,10 +281,10 @@ function setup(branch: unknown[] = [], mode = "tui", fullscreen = false) {
     for (const h of handlers.get(name) ?? []) await h(event, ctx);
   };
   const of = (ch: string) => sent.filter(([c]) => c === ch).map(([, d]) => d);
-  /** The pill widget's text, as pi would draw it. */
+  /** The pill widget's text, as pi would draw it, without links (a notebook name links to the browser where the terminal shows links). */
   const pillText = () => {
     const w = widgets.get("pi-marimo-pill") ?? [...widgets.values()][0];
-    return w ? w({ requestRender: () => undefined }, { fg: (_c: string, t: string) => t, bold: (t: string) => t }).render(80).join("\n") : undefined;
+    return w ? w({ requestRender: () => undefined }, { fg: (_c: string, t: string) => t, bold: (t: string) => t }).render(80).join("\n").replace(/\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/gu, "") : undefined;
   };
   /** Runs before_agent_start as Pi would and returns the message it adds, persisting it on the branch. */
   const prompt = async (event: unknown = {}) => {

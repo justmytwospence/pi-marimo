@@ -146,4 +146,4 @@ Every notebook this session uses is a row under Pi's prompt:
  ● fit.py:2718 · running Data loading › Model fit 0:12 · 2 queued
 ```
 
-`↓` at the bottom of the prompt selects them; Enter opens the notebook, `x` twice interrupts it. A row shows `✗` after a run broke cells, until your next message. Outside the TUI (RPC, print) the same appears as footer lines under the status keys `marimo`, `marimo-2`, and so on.
+`↓` at the bottom of the prompt selects them; Enter opens the notebook, `x` twice interrupts it. A click on a notebook's name opens it in your browser (in terminals that show links); a click elsewhere on its row opens it in Pi. A row shows `✗` after a run broke cells, until your next message. Outside the TUI (RPC, print) the same appears as footer lines under the status keys `marimo`, `marimo-2`, and so on.

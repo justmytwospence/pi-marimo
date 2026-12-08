@@ -8,9 +8,12 @@
 //   open in no browser and pinned files not open; they replace the footer lines. They are the pill's
 //   `rows` (activity.ts), so a host (pi-subagents' list, or pi-bg's pill) draws them, and alone
 //   pi-marimo draws its own. ↓ at the prompt selects them, Enter opens the notebook's view (a server
-//   open in no browser opens in the browser), `x` twice interrupts a running one.
+//   open in no browser opens in the browser), `x` twice interrupts a running one. A notebook's name
+//   is an OSC 8 link to its server's editor, so a click on the name opens it in the browser (pill.ts
+//   leaves link presses to Pi); a click elsewhere on the row opens the view as Enter does.
 // - marimo-lens selections the user made since their last message add `2 selections` to the pill,
 //   and every open selection is counted in the notebook's row.
+import { getCapabilities, hyperlink } from "@earendil-works/pi-tui";
 import { basename } from "../core/io.ts";
 import { shortWhere, statusParts } from "../core/render.ts";
 import { interruptKey, notebookKey } from "./identity.ts";
@@ -49,14 +52,19 @@ function outcomeText(native: Activity, ms: number, broke = 0): string {
 }
 
 /** `fit.py:2718 · running Model fit 0:12 · 2 queued · 1 error: ...`: the notebook as the footer drew it, in the same colors. */
-export function footerLine(name: string, where: string | undefined, parts: string[] | ((th: ActivityTheme) => string[]), waiting = false) {
+export function footerLine(name: string, where: string | undefined, parts: string[] | ((th: ActivityTheme) => string[]), waiting = false, url?: string) {
   return (th: ActivityTheme): string => {
-    const label = waiting ? th.fg("muted", name) : th.bold(th.fg("accent", name));
+    const styled = waiting ? th.fg("muted", name) : th.bold(th.fg("accent", name));
+    // The name links to the notebook in the browser where the terminal shows links.
+    const label = url && getCapabilities().hyperlinks ? hyperlink(styled, url) : styled;
     const head = `${label}${where ? `${where.startsWith(":") ? "" : " "}${th.fg("dim", where)}` : ""}`;
     const rest = typeof parts === "function" ? parts(th) : parts;
     return [head, ...rest.filter(Boolean)].join(th.fg("dim", " · "));
   };
 }
+
+/** Where a followed notebook opens in the browser: its server's editor on its file. */
+export const notebookUrl = (a: { url: string; path: string }): string => `${a.url}/?file=${encodeURIComponent(a.path)}`;
 
 export interface SourceActions {
   followed(): Followed[];
@@ -278,7 +286,7 @@ export class NotebookSource {
         sp.errors ? `${th.fg("error", `${sp.errors} error${sp.errors === 1 ? "" : "s"}`)}${sp.firstError ? `${th.fg("dim", ":")} ${th.fg("muted", sp.firstError)}${sp.errors > 1 ? th.fg("muted", ` +${sp.errors - 1}`) : ""}` : ""}` : "",
         ...extras.map((x) => th.fg("dim", x)),
         ...(!sp.running && !native?.running && ended ? [th.fg("dim", `${ended.summary} · ${runTime(ended.at, now)}`)] : []),
-      ]);
+      ], false, notebookUrl(f.attachment));
       return { path: f.attachment.path, entry: { ...e, detail: [where, e.detail].filter(Boolean).join(" · "), stats, line } };
     });
     const unopened = (this.actions.unopened?.() ?? []).map((u) => ({
@@ -290,7 +298,7 @@ export class NotebookSource {
         status: "done" as const,
         stats: "",
         startedAt: 0,
-        line: footerLine(basename(u.path), u.where, (th) => [th.fg("dim", u.state)], true),
+        line: footerLine(basename(u.path), u.where, (th) => [th.fg("dim", u.state)], true, u.url),
       },
     }));
     return [...followed, ...unopened].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)).map((r) => r.entry);

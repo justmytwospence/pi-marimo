@@ -89,3 +89,19 @@ it("reselects the same row when its view returns, not the prompt", async () => {
     expect(pill.isSelected).toBe(false); expect(widget.render(100)).toHaveLength(3);
   } finally { pill.dispose(); }
 });
+
+it("leaves a press on a link in a row to Pi, and a press elsewhere on the row opens it", () => {
+  const openRow = vi.fn();
+  const link = (text: string) => `\x1b]8;;http://localhost:2718/?file=a.py\x07${text}\x1b]8;;\x07`;
+  const row = { key: "a", label: "a.py", detail: "", status: "done" as const, stats: "", startedAt: 0, line: () => `${link("a.py")}:2718 · idle` };
+  const { pill, widget } = setup({ pill: () => ({ label: "", rows: [row] }), open: () => {}, openRow });
+  try {
+    widget.render(100);
+    const at = (type: string, x: number) => widget.handleMouse({ type, button: "left", x, y: 0 });
+    // ` ○ ` comes first, so the name starts at column 3.
+    expect(at("press", 4)).toBeUndefined();
+    expect(at("press", 9)).toEqual({ handled: true, render: false });
+    expect(at("click", 9)).toEqual({ handled: true });
+    expect(openRow).toHaveBeenCalledExactlyOnceWith("a");
+  } finally { pill.dispose(); }
+});
