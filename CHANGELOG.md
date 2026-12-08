@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0
 
 - A click on a notebook's name in the rows under the prompt opens it in the browser; the name is a link to its server's editor. A click elsewhere on the row still opens Pi's view.
 
