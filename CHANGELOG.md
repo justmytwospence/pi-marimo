@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.1
 
 - Sessions in different checkouts of one repository (a worktree's and the main one's) keep to their own copies of a notebook. A session forked into another checkout no longer brings along the notebooks its parent opened elsewhere, which it followed and counted as its own; saved notebook lists now record the checkout they belong to.
 - Notebooks a session opened itself no longer count against `maxNotebooks`, so one opened on purpose is always followed, and shows while it waits for a kernel, however many others run.
