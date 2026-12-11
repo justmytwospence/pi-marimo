@@ -28,7 +28,7 @@ Settings live in `marimo.json`.
 
 | key | default | |
 |---|---|---|
-| `maxNotebooks` | `8` | notebooks followed at once in auto mode (1 to 32) |
+| `maxNotebooks` | `8` | notebooks under the working directory followed at once in auto mode (1 to 32); the ones the session opened itself come on top |
 | `context` | `true` | put the notebooks' state in the agent's context |
 | `contextMode` | `"changes"` | append state changes after a baseline; `"full"` sends full updates for compatibility or debugging |
 | `liveCharts` | `true` | run Plotly charts live; `false` draws pictures |

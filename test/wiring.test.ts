@@ -601,7 +601,7 @@ test("session scope: a notebook open under the cwd gets no footer until this ses
   // The agent works in it: footer, and saved with the session.
   await x.fire("tool_call", { input: { command: pair } });
   await until(() => /nb\.py/u.test(x.statuses.get("marimo") ?? ""));
-  expect(x.entries).toContainEqual({ type: "custom", customType: "pi-marimo", data: { engaged: ["/w/nb.py"] } });
+  expect(x.entries).toContainEqual({ type: "custom", customType: "pi-marimo", data: { engaged: ["/w/nb.py"], cwd: "/w" } });
   await x.fire("session_shutdown");
 
   // Resumed: shown without another touch.

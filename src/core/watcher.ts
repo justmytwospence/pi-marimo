@@ -28,7 +28,7 @@ export interface WatcherOptions {
   /** The host records of the running marimo servers; defaults to marimo's private records. */
   findHosts?: () => Promise<HostRecord[]>;
   pollMs?: number;
-  /** Most notebooks followed at once in auto mode. */
+  /** Most notebooks under the cwd followed at once in auto mode; the ones this session opened (include) come on top. */
   maxNotebooks?: number;
   onChange: () => void;
 }
@@ -466,7 +466,12 @@ export class MarimoWatcher {
       shown = [];
       for (const w of withReal) if (this.includedPaths.has(w.canonicalPath) || (w.only && await this.local(w.canonicalPath, cwd))) shown.push(w);
     }
-    return shown.map(({ only: _only, ...w }) => w).sort((a, b) => (a.canonicalPath < b.canonicalPath ? -1 : a.canonicalPath > b.canonicalPath ? 1 : a.url < b.url ? -1 : 1)).slice(0, this.options.maxNotebooks ?? 8);
+    // The notebooks this session opened or pinned always show; only the others count against the limit.
+    const own = (w: Waiting): boolean => w.pinned !== undefined || this.includedPaths.has(w.canonicalPath);
+    const byPath = (a: Waiting, b: Waiting): number => (a.canonicalPath < b.canonicalPath ? -1 : a.canonicalPath > b.canonicalPath ? 1 : a.url < b.url ? -1 : 1);
+    const all = shown.map(({ only: _only, ...w }) => w).sort(byPath);
+    const others = new Set(all.filter((w) => !own(w)).slice(0, this.options.maxNotebooks ?? 8));
+    return all.filter((w) => own(w) || others.has(w));
   }
 
   /** The notebooks to follow now, keyed by server and file, and those waiting for a kernel. */
@@ -496,15 +501,20 @@ export class MarimoWatcher {
       for (const s of sessions) if (this.includedPaths.has(real.get(s)!)) add(s);
       return { targets: out, waiting };
     }
-    // Notebooks this session opened itself (/marimo edit) come first, wherever they are.
+    // Notebooks this session opened itself (/marimo edit, a tool's notebook path) are followed
+    // wherever they are, and do not count against the limit: one opened on purpose must not be
+    // crowded out.
     for (const s of sessions) if (this.includedPaths.has(real.get(s)!)) add(s);
     this.realCwd ??= await this.real(this.options.cwd);
     const cwd = this.realCwd;
-    const local: NotebookSession[] = [];
-    for (const s of sessions) if (await this.local(real.get(s)!, cwd)) local.push(s);
-    for (const s of local) add(s);
-    const max = this.options.maxNotebooks ?? 8;
-    return { targets: new Map([...out].slice(0, max)), waiting };
+    let room = this.options.maxNotebooks ?? 8;
+    for (const s of sessions) {
+      if (room <= 0) break;
+      if (out.has(`${s.url} ${real.get(s)!}`) || !(await this.local(real.get(s)!, cwd))) continue;
+      add(s);
+      room--;
+    }
+    return { targets: out, waiting };
   }
 
   private reconcile(targets: Map<string, Target>): void {

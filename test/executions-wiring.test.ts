@@ -664,6 +664,28 @@ test("ambiguous filenames do not match arbitrary path suffixes", async () => {
   expect(x.spawns).toEqual([]);
 });
 
+test("a bare file name means the working directory's copy when it has one, never another worktree's", () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pm-tree-")));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, ".worktrees", "a"), { recursive: true });
+  writeFileSync(join(dir, "nb.py"), "");
+  writeFileSync(join(dir, ".worktrees", "a", "nb.py"), "");
+  const x = setup();
+  // Only the other worktree's copy is followed (this checkout's has no kernel yet).
+  x.followed.splice(0, 1, notebook(join(dir, ".worktrees", "a", "nb.py")));
+  x.ctx.cwd = dir;
+  x.start();
+  expect(() => x.manager.resolveNotebook({ notebook: "nb.py" })).toThrow("No matching");
+  // Without a file of that name here, the followed one of that name is meant.
+  x.ctx.cwd = join(dir, "elsewhere");
+  expect(x.manager.resolveNotebook({ notebook: "nb.py" })).toBe(x.followed[0]);
+  // With this checkout's copy followed too, the bare name is that one.
+  x.ctx.cwd = dir;
+  x.followed.push(notebook(join(dir, "nb.py"), "http://127.0.0.1:2801", "main"));
+  x.manager.update(x.followed);
+  expect(x.manager.resolveNotebook({ notebook: "nb.py" })).toBe(x.followed[1]);
+});
+
 test("rechecks captured session after acquisition and immediately before CLI spawn, never retargets", async () => {
   const x = setup("subscribed", { holdHelp: true }); x.start();
   const executing = x.manager.execute({ code: "x", yield_ms: 1000 });

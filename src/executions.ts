@@ -431,9 +431,12 @@ export class ExecutionSession {
       const absolute = this.ctx ? resolve(this.ctx.cwd, requested) : requested;
       // A path through a symlink (macOS /tmp is /private/tmp) names the notebook by its canonical path.
       let real = absolute;
-      try { real = realpathSync(absolute); } catch { /* not on disk: compare as given */ }
+      let onDisk = false;
+      try { real = realpathSync(absolute); onDisk = true; } catch { /* not on disk: compare as given */ }
       matches = connected.filter(f => [requested, absolute, real].some(p => f.canonicalPath === p || f.attachment.path === p));
-      if (!matches.length && basename(requested) === requested) matches = connected.filter(f => basename(f.attachment.path) === requested || basename(f.canonicalPath ?? "") === requested);
+      // A bare file name means the one in the working directory when it has one (another worktree's
+      // copy of the same notebook is not it); only otherwise a followed notebook of that name.
+      if (!matches.length && !onDisk && basename(requested) === requested) matches = connected.filter(f => basename(f.attachment.path) === requested || basename(f.canonicalPath ?? "") === requested);
     } else matches = connected.filter(f => f.engaged);
     if (matches.length === 1) return matches[0]!;
     const candidates = (matches.length ? matches : connected).map(f => `${f.canonicalPath ?? f.attachment.path} (${f.attachment.url})`).join("\n");

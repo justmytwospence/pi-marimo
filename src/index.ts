@@ -30,7 +30,7 @@ import { ambiguityNote, lensLines, lensStatusText, relativePath, shortWhere, sna
 import { captureContext, contextMessage, type ContextMode } from "./core/context.ts";
 import { notebookCompactionContext } from "./core/compaction-context.ts";
 import { captureConnectionDiagnostics, connectionDiagnostics } from "./core/connection-diagnostics.ts";
-import { basename } from "./core/io.ts";
+import { basename, within } from "./core/io.ts";
 import { nodeIo } from "./core/node-io.ts";
 import { ownExecutions, stripScratchLens } from "./core/execution.ts";
 import { outputLeaves, type CellOutput } from "./core/output.ts";
@@ -73,7 +73,7 @@ import type { Followed } from "./core/watcher.ts";
 import { loadConfig } from "./config.ts";
 import { setIcons } from "./ui/glyphs.ts";
 import { DEFAULT_VIEW_PREFERENCES, SessionPreferences } from "./ui/settings.ts";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
@@ -169,20 +169,52 @@ export function renderPng(renderer: Pick<ChartRenderer, "request" | "peek">, spe
 
 type Entry = { type?: string; customType?: string; data?: unknown };
 
-/** The latest list a session entry saved under `key` (`engaged`, `included`). */
-function savedList(entries: readonly Entry[], key: "engaged" | "included"): string[] {
+/** The latest list a session entry saved under `key` (`engaged`, `included`), and the cwd it was saved in. */
+function savedList(entries: readonly Entry[], key: "engaged" | "included"): { paths: string[]; cwd?: string } {
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
     if (entry?.type !== "custom" || entry.customType !== ENTRY) continue;
-    const list = (entry.data as Record<string, unknown> | undefined)?.[key];
-    if (Array.isArray(list)) return list.filter((p): p is string => typeof p === "string");
+    const data = entry.data as Record<string, unknown> | undefined;
+    const list = data?.[key];
+    if (Array.isArray(list)) return { paths: list.filter((p): p is string => typeof p === "string"), ...(typeof data?.cwd === "string" ? { cwd: data.cwd } : {}) };
   }
-  return [];
+  return { paths: [] };
 }
 
-const savedEngaged = (entries: readonly Entry[]): string[] => savedList(entries, "engaged");
-/** The notebooks this session opened itself (/marimo edit, /marimo new), followed wherever they are. */
-const savedIncluded = (entries: readonly Entry[]): string[] => savedList(entries, "included");
+/**
+ * The notebooks a session restores under `key`: `engaged` (worked in) or `included` (opened itself,
+ * followed wherever they are). A list saved in another checkout, as a session forked into a worktree
+ * carries its parent's entries, keeps only the notebooks under this cwd (`realCwd`, canonical like
+ * the saved paths): the parent's others are not this session's, and would take its follow slots and
+ * share names with this checkout's own copies. A list saved without its cwd (before entries named
+ * it) counts as another checkout's when the session was forked from one (`parentCwd`). `dropped`
+ * says whether any were left out, so the scoped list can be saved.
+ */
+export function restoredList(entries: readonly Entry[], key: "engaged" | "included", cwd: string, realCwd: string, parentCwd?: string): { paths: string[]; dropped: boolean } {
+  const saved = savedList(entries, key);
+  const foreign = saved.cwd !== undefined ? saved.cwd !== cwd : parentCwd !== undefined && parentCwd !== cwd;
+  if (!foreign) return { paths: saved.paths, dropped: false };
+  const paths = saved.paths.filter((p) => within(p, realCwd) || within(p, cwd));
+  return { paths, dropped: paths.length !== saved.paths.length };
+}
+
+/** The cwd of the session this one was forked from, "" when it cannot be read, undefined when none. */
+export function parentCwdOf(header: { parentSession?: string } | null | undefined): string | undefined {
+  if (!header?.parentSession) return undefined;
+  let fd: number | undefined;
+  try {
+    fd = openSync(header.parentSession, "r");
+    const buf = Buffer.alloc(8192);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    const first = buf.subarray(0, n).toString("utf8").split("\n")[0]!;
+    const cwd = (JSON.parse(first) as { cwd?: unknown }).cwd;
+    return typeof cwd === "string" ? cwd : "";
+  } catch {
+    return "";
+  } finally {
+    if (fd !== undefined) try { closeSync(fd); } catch { /* already closed */ }
+  }
+}
 
 function savedMode(entries: readonly Entry[]): Mode | undefined {
   for (let i = entries.length - 1; i >= 0; i--) {
@@ -236,6 +268,10 @@ export function executionCommand(config: Pick<Config, "execution" | "server">, c
 export default function piMarimo(pi: ExtensionAPI): void {
   let watcher: MarimoWatcher | undefined;
   let ctxRef: ExtensionContext | undefined;
+  /** Save the notebooks this session opened or worked in, with the checkout they belong to (see restoredList). */
+  const saveList = (key: "engaged" | "included"): void => {
+    if (watcher) pi.appendEntry(ENTRY, { [key]: key === "engaged" ? watcher.engaged() : watcher.included(), ...(ctxRef ? { cwd: ctxRef.cwd } : {}) });
+  };
   /** Pi's TUI, captured through an empty widget, so transcript charts can ask for a redraw. */
   let tuiRef: { requestRender(): void } | undefined;
   const chartComponents = new Map<string, ChatChart>();
@@ -381,7 +417,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
     if (!watcher) return;
     const before = watcher.engaged().length;
     watcher.touch([{ url: f.attachment.url, file: f.attachment.path, session: f.attachment.sessionId }]);
-    if (watcher.engaged().length !== before) pi.appendEntry(ENTRY, { engaged: watcher.engaged() });
+    if (watcher.engaged().length !== before) saveList("engaged");
     touchedAt.set(f.attachment.path, prompts);
     publishAgentTarget(f);
   };
@@ -401,7 +437,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
       if (watcher) {
         const before = watcher.engaged().length;
         watcher.touch([{ url: m.serverUrl, file: m.path }]);
-        if (watcher.engaged().length !== before) pi.appendEntry(ENTRY, { engaged: watcher.engaged() });
+        if (watcher.engaged().length !== before) saveList("engaged");
       }
       const idle = ctxRef?.isIdle() !== false;
       pi.sendUserMessage(`Agent message from marimo (notebook ${relativePath(m.path, ctxRef?.cwd ?? "")}).\n${m.text}`, idle ? undefined : { deliverAs: "followUp" });
@@ -548,7 +584,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
       if (watcher) {
         const before = watcher.engaged().length;
         watcher.touch([{ url: f.attachment.url, file: f.attachment.path }]);
-        if (watcher.engaged().length !== before) pi.appendEntry(ENTRY, { engaged: watcher.engaged() });
+        if (watcher.engaged().length !== before) saveList("engaged");
       }
       const idle = ctxRef?.isIdle() !== false;
       pi.sendUserMessage(askMessage(text, f, cell, ctxRef?.cwd ?? ""), idle ? undefined : { deliverAs: "followUp" });
@@ -697,8 +733,8 @@ export default function piMarimo(pi: ExtensionAPI): void {
     const real = await realpath(abs).catch(() => abs);
     watcher.include([real]);
     watcher.engage([real]);
-    pi.appendEntry(ENTRY, { included: watcher.included() });
-    pi.appendEntry(ENTRY, { engaged: watcher.engaged() });
+    saveList("included");
+    saveList("engaged");
     const find = () => watcher?.followed().find((f) => f.canonicalPath === real || f.attachment.path === abs);
     // Rescan until the watcher follows it (including the path again makes the next scan one to wait for).
     const follow = async (tries: number) => {
@@ -922,8 +958,16 @@ export default function piMarimo(pi: ExtensionAPI): void {
     watcher = new MarimoWatcher({ io: nodeIo(), cwd: ctx.cwd, maxNotebooks, onChange: schedule });
     const branch = ctx.sessionManager.getBranch() as Entry[];
     watcher.mode = savedMode(branch) ?? { kind: "auto" };
-    watcher.engage(savedEngaged(branch));
-    watcher.include(savedIncluded(branch));
+    // A forked session (a worktree's) leaves its parent's notebooks from other checkouts behind.
+    let realCwd = ctx.cwd;
+    try { realCwd = realpathSync(ctx.cwd); } catch { /* compare as given */ }
+    const parentCwd = parentCwdOf(ctx.sessionManager.getHeader?.());
+    const engaged = restoredList(branch, "engaged", ctx.cwd, realCwd, parentCwd);
+    const included = restoredList(branch, "included", ctx.cwd, realCwd, parentCwd);
+    watcher.engage(engaged.paths);
+    watcher.include(included.paths);
+    if (included.dropped) saveList("included");
+    if (engaged.dropped) saveList("engaged");
     watcher.start();
     executions.start(ctx, config);
     executions.update(watcher.followed());
@@ -1039,7 +1083,8 @@ export default function piMarimo(pi: ExtensionAPI): void {
     } catch { /* not followed: open it */ }
     const abs = resolve(cwd, notebook);
     const real = await realpath(abs).catch(() => abs);
-    const bare = basename(notebook) === notebook;
+    // A bare name matches waiting servers by file name only when the working directory has no such file.
+    const bare = basename(notebook) === notebook && !existsSync(abs);
     const waiting = watcher.waiting().filter((w) => (!url || sameServer(url, w.url)) && (w.path === abs || w.canonicalPath === abs || w.canonicalPath === real || (bare && basename(w.path) === notebook)));
     if (waiting.length > 1) return `marimo: several servers wait for ${notebook} (${waiting.map((w) => `${w.path} at ${w.url}`).join(", ")}); pass its full path or url`;
     try {
@@ -1090,7 +1135,7 @@ export default function piMarimo(pi: ExtensionAPI): void {
     if (watcher !== owner) return undefined;
     const before = watcher.engaged().length;
     watcher.touch(targets);
-    if (watcher.engaged().length !== before) pi.appendEntry(ENTRY, { engaged: watcher.engaged() });
+    if (watcher.engaged().length !== before) saveList("engaged");
     for (const path of watcher.targeted(targets)) touchedAt.set(path, prompts);
     const candidates = targets.map((t) => watcher!.ambiguous(t)).find((c) => c.length);
     if (candidates) {
